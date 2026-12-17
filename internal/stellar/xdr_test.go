@@ -1006,3 +1006,42 @@ func TestDecodeAddress_Errors(t *testing.T) {
 		})
 	}
 }
+
+// TestMapField covers both the lookup and the missing-field error, which has
+// to name the field and hand back a zero ScVal.
+func TestMapField(t *testing.T) {
+	fields := map[string]xdr.ScVal{"amount": ScvU64(1250)}
+
+	tests := []struct {
+		name    string
+		m       map[string]xdr.ScVal
+		key     string
+		wantErr string
+	}{
+		{name: "present", m: fields, key: "amount"},
+		{name: "missing", m: fields, key: "payer", wantErr: `stellar: map missing field "payer"`},
+		{name: "empty map", m: map[string]xdr.ScVal{}, key: "amount", wantErr: `stellar: map missing field "amount"`},
+		{name: "nil map", m: nil, key: "amount", wantErr: `stellar: map missing field "amount"`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := MapField(tc.m, tc.key)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("MapField returned unexpected error: %v", err)
+				}
+				if got != tc.m[tc.key] {
+					t.Errorf("MapField = %+v, want %+v", got, tc.m[tc.key])
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("MapField error = %v, want %q", err, tc.wantErr)
+			}
+			if got != (xdr.ScVal{}) {
+				t.Errorf("MapField = %+v alongside an error, want the zero ScVal", got)
+			}
+		})
+	}
+}
