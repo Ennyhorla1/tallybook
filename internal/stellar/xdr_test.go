@@ -935,3 +935,74 @@ func ExampleScvVec() {
 	// 1
 	// MppSession
 }
+
+// TestDecodeAddress_Errors drives every error return in DecodeAddress. The
+// XDR union lets a Type disagree with the arm that is actually set, so each
+// malformed shape a decoder could be handed gets its own case.
+func TestDecodeAddress_Errors(t *testing.T) {
+	address := func(a xdr.ScAddress) xdr.ScVal {
+		return xdr.ScVal{Type: xdr.ScValTypeScvAddress, Address: &a}
+	}
+
+	tests := []struct {
+		name      string
+		value     xdr.ScVal
+		wrongType bool
+		wantErr   string
+	}{
+		{
+			name:      "not an address",
+			value:     ScvVoid(),
+			wrongType: true,
+			wantErr:   "expected ScVal type",
+		},
+		{
+			name:      "address type with no address",
+			value:     xdr.ScVal{Type: xdr.ScValTypeScvAddress},
+			wrongType: true,
+			wantErr:   "expected ScVal type",
+		},
+		{
+			name:    "account with no account id",
+			value:   address(xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeAccount}),
+			wantErr: "account type but no ed25519 key",
+		},
+		{
+			name: "account with no ed25519 key",
+			value: address(xdr.ScAddress{
+				Type:      xdr.ScAddressTypeScAddressTypeAccount,
+				AccountId: &xdr.AccountId{Type: xdr.PublicKeyTypePublicKeyTypeEd25519},
+			}),
+			wantErr: "account type but no ed25519 key",
+		},
+		{
+			name:    "contract with no contract id",
+			value:   address(xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract}),
+			wantErr: "contract type but no contract id",
+		},
+		{
+			name:    "unsupported address type",
+			value:   address(xdr.ScAddress{Type: xdr.ScAddressType(99)}),
+			wantErr: "unsupported ScAddress type",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := DecodeAddress(tc.value)
+			if err == nil {
+				t.Fatalf("DecodeAddress = %q, want an error", got)
+			}
+			if got != "" {
+				t.Errorf("DecodeAddress returned %q alongside an error, want empty", got)
+			}
+			var typeErr *ErrWrongScValType
+			if errors.As(err, &typeErr) != tc.wrongType {
+				t.Errorf("errors.As(%v, *ErrWrongScValType) = %t, want %t", err, !tc.wrongType, tc.wrongType)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
