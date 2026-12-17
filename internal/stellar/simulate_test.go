@@ -59,9 +59,9 @@ func TestSimulateCall_ErrorBranches(t *testing.T) {
 			wantErrText: "stellar: simulate fn",
 		},
 		{
-			name:        "simulation error field set",
-			fixture:     "simulate_simulation_error",
-			wantErrAs:   new(*ErrSimulationFailed),
+			name:      "simulation error field set",
+			fixture:   "simulate_simulation_error",
+			wantErrAs: new(*ErrSimulationFailed),
 		},
 		{
 			name:        "empty results slice",
