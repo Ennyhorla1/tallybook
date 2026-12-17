@@ -1045,3 +1045,34 @@ func TestMapField(t *testing.T) {
 		})
 	}
 }
+
+// TestMarshalScValBase64_Errors covers the marshal failure: an ScVal whose
+// discriminant names no XDR arm cannot be encoded.
+func TestMarshalScValBase64_Errors(t *testing.T) {
+	tests := []struct {
+		name  string
+		value xdr.ScVal
+	}{
+		{name: "discriminant past the last arm", value: xdr.ScVal{Type: xdr.ScValType(999)}},
+		{name: "negative discriminant", value: xdr.ScVal{Type: xdr.ScValType(-1)}},
+		{name: "invalid value nested in a vec", value: ScvVec([]xdr.ScVal{{Type: xdr.ScValType(999)}})},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := MarshalScValBase64(tc.value)
+			if err == nil {
+				t.Fatalf("MarshalScValBase64 = %q, want an error", got)
+			}
+			if got != "" {
+				t.Errorf("MarshalScValBase64 returned %q alongside an error, want empty", got)
+			}
+			if !strings.HasPrefix(err.Error(), "stellar: marshal scval: ") {
+				t.Errorf("error = %q, want the marshal context", err)
+			}
+			if errors.Unwrap(err) == nil {
+				t.Errorf("error %v does not wrap the XDR encoder's error", err)
+			}
+		})
+	}
+}
