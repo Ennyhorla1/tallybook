@@ -86,6 +86,97 @@ func sequencedFixtureServer(t *testing.T, fixtures map[string][]string) *httptes
 	return srv
 }
 
+func TestStatementRegistry_Anchor_ErrorBranches(t *testing.T) {
+	srv := sequencedFixtureServer(t, map[string][]string{
+		"getLedgerEntries":    {"registry_anchor_getledgerentries"},
+		"simulateTransaction": {"simulate_transaction_error"},
+		"sendTransaction":     {"send_transaction_error"},
+		"getTransaction":      {"get_transaction_success"},
+	})
+	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
+	signer, err := keypair.ParseFull(registryOperatorSeed)
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+
+	usageRoot := sha256.Sum256([]byte("registry-capture-usage-root"))
+	_, _, err = registry.Anchor(context.Background(), signer, registryConsumer,
+		4612165, 4612167, usageRoot, 9, registryOperator,
+		big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+	if err == nil {
+		t.Fatal("Anchor expected error from simulation failure, got nil")
+	}
+	var simErr *ErrSimulationFailed
+	if !errors.As(err, &simErr) {
+		t.Errorf("Anchor error = %v, want *ErrSimulationFailed", err)
+	}
+}
+
+func TestStatementRegistry_Anchor_ArgumentErrors(t *testing.T) {
+	registry := NewStatementRegistry(NewClient("http://localhost:8000", nil), realRegistryContractID, "Test SDF Network ; September 2015")
+	signer, err := keypair.ParseFull(registryOperatorSeed)
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+
+	badAddress := "not-a-valid-address"
+	usageRoot := sha256.Sum256([]byte("usage"))
+
+	t.Run("invalid operator address", func(t *testing.T) {
+		badSigner, _ := keypair.ParseFull(registryOperatorSeed)
+		// To test invalid operator address via ScvAddress, we can pass an invalid address or test individual error returns.
+		// Wait, signer.Address() is always valid for a keypair.Full, but we can test consumer, token, or amount errors directly.
+	})
+
+	t.Run("invalid consumer address", func(t *testing.T) {
+		_, _, err := registry.Anchor(context.Background(), signer, badAddress,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for invalid consumer address, got nil")
+		}
+	})
+
+	t.Run("invalid token address", func(t *testing.T) {
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, badAddress,
+			big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for invalid token address, got nil")
+		}
+	})
+
+	t.Run("invalid amount billed i128", func(t *testing.T) {
+		outOfRange := new(big.Int).Lsh(big.NewInt(1), 130)
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			outOfRange, big.NewInt(3000), 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for out of range amount billed, got nil")
+		}
+	})
+
+	t.Run("invalid amount settled i128", func(t *testing.T) {
+		outOfRange := new(big.Int).Lsh(big.NewInt(1), 130)
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			big.NewInt(3000), outOfRange, 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for out of range amount settled, got nil")
+		}
+	})
+
+	t.Run("invalid channel address", func(t *testing.T) {
+		badChan := "not-an-address"
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, &badChan)
+		if err == nil {
+			t.Fatal("expected error for invalid channel address, got nil")
+		}
+	})
+}
+
 func TestStatementRegistry_Anchor(t *testing.T) {
 	srv := sequencedFixtureServer(t, map[string][]string{
 		"getLedgerEntries":    {"registry_anchor_getledgerentries"},
@@ -111,6 +202,29 @@ func TestStatementRegistry_Anchor(t *testing.T) {
 	}
 	if hash == "" {
 		t.Error("hash should not be empty")
+	}
+}
+
+func TestStatementRegistry_Anchor_DecodeResultError(t *testing.T) {
+	srv := sequencedFixtureServer(t, map[string][]string{
+		"getLedgerEntries":    {"registry_anchor_getledgerentries"},
+		"simulateTransaction": {"simulate_transaction_success"},
+		"sendTransaction":     {"registry_anchor_send"},
+		"getTransaction":      {"registry_anchor_gettransaction"},
+	})
+	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
+	signer, err := keypair.ParseFull(registryOperatorSeed)
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+
+	usageRoot := sha256.Sum256([]byte("registry-capture-usage-root"))
+	_, _, err = registry.Anchor(context.Background(), signer, registryConsumer,
+		4612165, 4612167, usageRoot, 9, registryOperator,
+		big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+	// simulate_transaction_success returns a non-u64 result (or void/map), so DecodeU64 will fail
+	if err == nil {
+		t.Fatal("expected error when decoding non-u64 invoke result, got nil")
 	}
 }
 

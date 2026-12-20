@@ -1,6 +1,10 @@
 package stellar
 
 import (
+	"net/http/httptest"
+	"net/http"
+	"context"
+	"errors"
 	"bytes"
 	"encoding/base64"
 	"strings"
@@ -304,6 +308,87 @@ func TestAuthCredentialsAddressKey(t *testing.T) {
 // TestAuthCredentialsAddressKey_DistinguishesAddresses is the property
 // mergeAuthEntries actually depends on: two different addresses must not share
 // a key, or a caller's entry would supersede an unrelated recorded one.
+func TestInvokeAndSubmit_ErrorBranches(t *testing.T) {
+	tstKey, err := keypair.Random()
+	if err != nil {
+		t.Fatalf("random keypair: %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		account     string
+		serverResp  string
+		code        int
+		wantError   string
+		isSentinel  bool
+		sentinelErr error
+	}{
+		{
+			name:       "invalid source account",
+			account:    "invalid-g-address",
+			wantError:  "stellar: muxed account",
+		},
+		{
+			name:       "simulate transaction error",
+			account:    tstKey.Address(),
+			serverResp: `{"error": {"code": -32602, "message": "bad request"}}`,
+			wantError:  "stellar: simulate",
+		},
+		{
+			name:       "simulation failed error",
+			account:    tstKey.Address(),
+			serverResp: `{"result": {
+				"id": "test",
+				"status": "SUCCESS",
+				"results": [],
+				"error": "contract panicked"
+			}}`,
+			wantError:  "contract panicked",
+			isSentinel: true,
+			sentinelErr: &ErrSimulationFailed{}, // checked via errors.As
+		},
+		{
+			name:       "simulation no results",
+			account:    tstKey.Address(),
+			serverResp: `{"result": {
+				"id": "test",
+				"status": "SUCCESS",
+				"results": []
+			}}`,
+			wantError:  "no results",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if tt.serverResp != "" {
+					_, _ = w.Write([]byte(tt.serverResp))
+				} else {
+					_, _ = w.Write([]byte(`{"result": {"id": "test", "status": "SUCCESS"}}`))
+				}
+			}))
+			defer srv.Close()
+
+			client := NewClient(srv.URL, nil)
+			_, _, err := InvokeAndSubmit(context.Background(), client, network.TestNetPassphrase, tstKey, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "someFunc", nil)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tt.name)
+			}
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Errorf("error %q does not contain %q", err.Error(), tt.wantError)
+			}
+			if tt.isSentinel {
+				var simErr *ErrSimulationFailed
+				if !errors.As(err, &simErr) {
+					t.Errorf("expected ErrSimulationFailed, got %T: %v", err, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAuthCredentialsAddressKey_DistinguishesAddresses(t *testing.T) {
 	first, err := keypair.Random()
 	if err != nil {
