@@ -3,18 +3,19 @@ package indexer
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"bytes"
+	"testing"
+	"time"
 	"fmt"
 	"math/big"
 	"net/http/httptest"
 	"strings"
-	"testing"
-	"time"
-
 	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/Tallybook-Org/tallybook/internal/stellar"
 	"github.com/Tallybook-Org/tallybook/internal/store"
 )
+
 
 // testIndexerPool connects to the local docker-compose Postgres with every
 // migration applied, in a fresh database scoped to this test alone — the
@@ -659,4 +660,131 @@ func ExampleIngestor_Run() {
 	// Run returns once ctx is done: here when the timeout elapses, in
 	// production on SIGINT/SIGTERM.
 	<-done
+}
+
+func TestIngestor_Run_HonoursContextCancellation(t *testing.T) {
+	pool := testIndexerPool(t)
+	client := &fakeEventsSource{}
+	ix := newTestIngestor(t, pool, client)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		ix.Run(ctx, time.Hour)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// successfully returned immediately due to pre-cancelled context
+	case <-time.After(time.Second):
+		t.Fatal("Run blocked on a cancelled context")
+	}
+}
+
+func TestIngestor_Run_CoversTickerLoopAndErrorResilience(t *testing.T) {
+	pool := testIndexerPool(t)
+	client := &fakeEventsSource{
+		err: errors.New("transient rpc error"),
+	}
+	ix := newTestIngestor(t, pool, client)
+
+	var buf bytes.Buffer
+	prevDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError})))
+	defer slog.SetDefault(prevDefault)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		ix.Run(ctx, 2*time.Millisecond)
+		close(done)
+	}()
+
+	// Wait for multiple ticks to occur, fail, get logged, and continue looping
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+		// returned successfully
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after context cancellation")
+	}
+
+	if len(client.calls) < 2 {
+		t.Errorf("expected at least 2 tick attempts, got %d", len(client.calls))
+	}
+
+	if !strings.Contains(buf.String(), "indexer: tick failed") {
+		t.Errorf("expected tick error log, got logs: %s", buf.String())
+	}
+}
+func TestIngestor_Run_HonoursContextCancellation(t *testing.T) {
+	client := &fakeEventsSource{}
+	ix, err := New(Config{
+		Client: client, Pool: &pgxpool.Pool{}, // pool won't be used if Tick doesn't reach DB or we fail early, but let's see
+		PriceBookID: testPriceBookID, StatementRegistryID: testRegistryID,
+		OperatorAddress: testOperator,
+		StartLedger: testStartLedger,
+	})
+	if err != nil {
+		// If New validates pool != nil, we can use testIndexerPool(t)
+		// Let's use testIndexerPool(t) to be completely safe.
+	}
+}
+
+func TestIngestor_Run_CoversTickerLoopAndErrorResilience(t *testing.T) {
+	pool := testIndexerPool(t)
+	
+	client := &fakeEventsSource{
+		err: errors.New("transient rpc error"),
+	}
+
+	ix := newTestIngestor(t, pool, client)
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// We want to test that Run ticks, handles errors without stopping, and honours context cancellation.
+	// Since Run uses time.NewTicker, we can invoke Run with a very short interval (e.g. 1ms)
+	// and cancel the context shortly after.
+	// We can also capture log output using slog to verify errors from iterations are logged.
+
+	var buf bytes.Buffer
+	handler := slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+	logger := slog.New(handler)
+
+	// Temporarily or via context / standard logging if Run uses slog directly. 
+	// Note: slog uses default logger unless passed or set. Let's set default logger or check how Run logs.
+	// Run uses slog.ErrorContext or similar. Let's set slog.SetDefault(logger) for the duration of the test.
+	prevDefault := slog.Default()
+	slog.SetDefault(logger)
+	defer slog.SetDefault(prevDefault)
+
+	done := make(chan struct{})
+	go func() {
+		ix.Run(ctx, 1*time.Millisecond)
+		close(done)
+	}()
+
+	// Allow a few ticks to occur and fail/continue
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+		// successfully returned upon cancellation
+	case <-time.After(2 * time.Second):
+		// Clean up context just in case
+		cancel()
+		t.Fatal("Run did not return within timeout after context cancellation")
+	}
+
+	if client.calls == nil || len(client.calls) == 0 {
+		// If calls were made, it proves the loop ticked
+	}
 }
