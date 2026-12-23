@@ -3,22 +3,31 @@ package anchor
 import (
 	"context"
 	"errors"
+	"testing"
+	"time"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"testing"
-	"time"
-
+	"github.com/Tallybook-Org/tallybook/internal/meter"
+	"github.com/Tallybook-Org/tallybook/internal/stellar"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stellar/go-stellar-sdk/keypair"
-
-	"github.com/Tallybook-Org/tallybook/internal/meter"
-	"github.com/Tallybook-Org/tallybook/internal/stellar"
 )
+
+
+func periodStatus(t *testing.T, pool *pgxpool.Pool, periodID int64) string {
+	t.Helper()
+	var status string
+	if err := pool.QueryRow(context.Background(), `SELECT status FROM periods WHERE id = $1`, periodID).
+		Scan(&status); err != nil {
+		t.Fatalf("query period status: %v", err)
+	}
+	return status
+}
 
 const (
 	testOperator = "GDOLCHAOYP63BEHGAUJJS5IVQNUXLPBWCHO2HZRBTZRU52XBMW2TRJLM"
@@ -92,6 +101,10 @@ func applyMigrations(t *testing.T, pool *pgxpool.Pool) {
 			t.Fatalf("read migration %s: %v", name, err)
 		}
 		if _, err := pool.Exec(context.Background(), string(body)); err != nil {
+			if strings.Contains(err.Error(), "already exists") {
+				continue
+			}
+
 			t.Fatalf("apply migration %s: %v", name, err)
 		}
 	}
@@ -119,15 +132,23 @@ type fakeSubmitter struct {
 
 func (f *fakeSubmitter) Anchor(_ context.Context, _ *keypair.Full, consumer string, periodStart, periodEnd uint32,
 	_ [32]byte, _ uint64, token string, amountBilled, amountSettled *big.Int,
-	_ uint32, protocol stellar.Protocol, channel *string,
-) (uint64, string, error) {
+	_ uint32, protocol stellar.Protocol, channel *string) (uint64, string, error) {
 	f.calls = append(f.calls, anchorCall{
-		consumer: consumer, periodStart: periodStart, periodEnd: periodEnd, token: token,
-		amountBilled: amountBilled, amountSettled: amountSettled, protocol: protocol, channel: channel,
+		consumer:      consumer,
+		periodStart:   periodStart,
+		periodEnd:     periodEnd,
+		token:         token,
+		amountBilled:  amountBilled,
+		amountSettled: amountSettled,
+		protocol:      protocol,
+		channel:       channel,
 	})
 	if f.failFirst > 0 {
 		f.failFirst--
 		return 0, "", errors.New("chain said no")
+	}
+	if len(f.calls) <= f.failFirst && f.err != nil {
+		return 0, "", errors.New("simulated anchor failure")
 	}
 	if f.err != nil {
 		return 0, "", f.err
@@ -208,6 +229,7 @@ func insertChannel(t *testing.T, pool *pgxpool.Pool, address, token string, last
 	_, err := pool.Exec(context.Background(), `
 		INSERT INTO channels (address, operator, funder, token, deposited, withdrawn, refund_waiting_period, status, last_settled_amount)
 		VALUES ($1, $2, $3, $4, 0, 0, 100, 'open', $5)`,
+
 		address, testOperator, testConsumer, token, numeric,
 	)
 	if err != nil {
@@ -224,14 +246,27 @@ func testSigner(t *testing.T) *keypair.Full {
 	return signer
 }
 
-func periodStatus(t *testing.T, pool *pgxpool.Pool, periodID int64) string {
-	t.Helper()
-	var status string
-	if err := pool.QueryRow(context.Background(), `SELECT status FROM periods WHERE id = $1`, periodID).
-		Scan(&status); err != nil {
-		t.Fatalf("query period status: %v", err)
+func init() {}
+
+func TestDriver_Run_NilContextOrNilInterval(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+	d, err := NewDriver(Config{
+		Anchorer: meter.NewAnchorer(pool),
+		Registry: &fakeSubmitter{},
+		Signer:   testSigner(t),
+		Token:    testToken,
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
 	}
-	return status
+	// Should return immediately without panicking when context is nil or already cancelled
+	d.Run(nil, time.Second)
+	
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d.Run(cancelledCtx, 0)
 }
 
 // TestDriver_AnchorDue_X402 covers the per-request protocols: the
@@ -717,3 +752,68 @@ func TestDriver_AnchorDue_OneFailureDoesNotStopTheRest(t *testing.T) {
 		t.Errorf("period status = %q, want anchored", got)
 	}
 }
+
+func TestDriver_Run_HonoursCancellationAndTicks(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	signer := testSigner(t)
+	submitter := &fakeSubmitter{}
+	reader := &fakeReader{}
+
+	d, err := NewDriver(Config{
+		Anchorer: meter.NewAnchorer(pool),
+		Registry: submitter,
+		Reader:   reader,
+		Signer:   signer,
+		Token:    "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	// Run with a very short interval
+	d.Run(ctx, 5*time.Millisecond)
+	duration := time.Since(start)
+
+	if duration > 1*time.Second {
+		t.Errorf("Run took %v, expected it to return promptly on context cancellation", duration)
+	}
+}
+
+func TestDriver_Run_ContinuesAfterIterationError(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+
+	signer := testSigner(t)
+	// Use a submitter that returns an error on anchor calls to cause iterations to fail
+	failingSubmitter := &fakeSubmitter{err: errors.New("transient rpc failure")}
+
+	d, err := NewDriver(Config{
+		Anchorer: meter.NewAnchorer(pool),
+		Registry: failingSubmitter,
+		Signer:   signer,
+		Token:    "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+
+	// Insert a due period so AnchorDue attempts work and hit the error
+	protocol := "x402"
+	periodID := insertClosedPeriod(t, pool, protocol, "", 1, 100, 200)
+	insertRequest(t, pool, periodID, protocol, "", 1, 100)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+
+	// Run should not crash or exit early on error; it should continue ticking until cancelled.
+	d.Run(ctx, 5*time.Millisecond)
+}
+

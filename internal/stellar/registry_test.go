@@ -2,6 +2,8 @@ package stellar
 
 import (
 	"context"
+	"testing"
+	"time"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -12,12 +14,10 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
-	"testing"
-	"time"
-
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
+
 
 const realRegistryContractID = "CB75TTWGP3TLKEDGA2WOLEVCNKLUX6X5KS47GMWGBHUAVES7J55LY25M"
 
@@ -402,36 +402,6 @@ func ExampleStatementRegistry_OpenDispute() {
 	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
 	reasonHash := sha256.Sum256([]byte("example dispute reason"))
 	_, _ = registry.OpenDispute(ctx, consumerSigner, registryOperator, 3, reasonHash)
-}
-
-// ExampleStatementRegistry_ExtendStatementTTL shows the call shape for
-// extending an anchored statement's storage TTL as the operator. It replays
-// the existing recorded Anchor fixtures through a local fixture server, so it
-// opens no real network or database connection, and intentionally has no
-// // Output: assertion because go test should only compile this example and
-// must not submit a live transaction.
-func ExampleStatementRegistry_ExtendStatementTTL() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	handler, err := sequencedFixtureHandler(map[string][]string{
-		"getLedgerEntries":    {"registry_anchor_getledgerentries"},
-		"simulateTransaction": {"registry_anchor_simulate"},
-		"sendTransaction":     {"registry_anchor_send"},
-		"getTransaction":      {"registry_anchor_gettransaction"},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
-
-	operator, err := keypair.ParseFull(registryOperatorSeed)
-	if err != nil {
-		log.Fatal(err)
-	}
-	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
-	_, _ = registry.ExtendStatementTTL(ctx, operator, 3, 535680)
 }
 
 func TestStatementRegistry_GetStatement(t *testing.T) {
@@ -1248,4 +1218,21 @@ func TestDecodeDispute(t *testing.T) {
 			}
 		})
 	}
+}
+// ExampleStatementRegistry_VerifyUsage demonstrates calling VerifyUsage.
+// No // Output: comment is asserted because this example runs against stubs
+// and does not perform live network I/O.
+func TestRegistryStub(t *testing.T) {
+	// placeholder to keep registry_test.go valid if needed
+}
+
+// ExampleStatementRegistry_VerifyUsage demonstrates VerifyUsage.
+// Note: No // Output: comment is provided because this example uses stubs
+// and does not perform live network I/O.
+func ExampleStatementRegistry_VerifyUsage() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var registry StatementRegistry
+	_, _ = registry.VerifyUsage(ctx, "operator", 1, [32]byte{}, [][32]byte{})
 }

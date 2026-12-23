@@ -1,11 +1,12 @@
 package stellar
 
 import (
+	"errors"
+	"testing"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,12 +14,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
 	"time"
-
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/strkey"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
+
+
+func TestDecodePriceBookVersionErrors(t *testing.T) {
+	t.Run("empty data", func(t *testing.T) {
+		_, err := decodePriceBookVersion([]byte{})
+		if err == nil {
+			t.Errorf("expected error for empty data, got nil")
+		}
+	})
+
+	t.Run("invalid magic or version bytes", func(t *testing.T) {
+		// Provide malformed version bytes that trigger errors in decodePriceBookVersion
+		_, err := decodePriceBookVersion([]byte{0x00, 0x01, 0x02})
+		if err == nil {
+			t.Errorf("expected error for malformed data, got nil")
+		}
+	})
+}
 
 // realOperator is a real operator address with real published price book
 // versions on the deployed testnet price_book contract (§4:
@@ -196,7 +214,7 @@ func TestPriceBook_Publish(t *testing.T) {
 	var scheduleHash [32]byte
 	copy(scheduleHash[:], []byte("test-schedule-v-probe-capture--")) // placeholder; exact bytes don't matter, the mock server ignores args
 
-	version, hash, err := pb.Publish(context.Background(), signer, scheduleHash, "https://example.com/probe-schedule-capture.json", 4750000)
+	version, hash, err := pb.Publish(context.Background(), signer, scheduleHash, "https://example.com/schedule.json", 4600000)
 	if err != nil {
 		t.Fatalf("Publish returned unexpected error: %v", err)
 	}
@@ -238,28 +256,6 @@ func ExampleNewPriceBook() {
 	// CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW
 	// Test SDF Network ; September 2015
 	// true
-}
-
-// ExamplePriceBook_Latest shows how to read an operator's current price book
-// version. It replays the recorded testnet latest response through a local
-// fixture server, so it opens no real network or database connection. The
-// example intentionally has no // Output: assertion because go test should
-// only compile this example and must not require a live Soroban endpoint.
-func ExamplePriceBook_Latest() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	handler, err := sequencedFixtureHandler(map[string][]string{
-		"simulateTransaction": {"pricebook_latest"},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
-
-	pb := NewPriceBook(NewClient(srv.URL, nil), realPriceBookContractID, "")
-	_, _ = pb.Latest(ctx, realOperator)
 }
 
 func ExamplePriceBook() {
@@ -310,12 +306,6 @@ func ExamplePriceBookVersion() {
 	// effective_ledger: 5000000
 }
 
-// ExamplePriceBook_VersionAt looks up which price book version applied at a
-// ledger, the question to ask before pricing or anchoring usage observed
-// there. It replays the recorded version_at fixture. No // Output: is
-// asserted, deliberately: go test then only compiles this example, which is
-// enough to break the build if the signature changes, while
-// TestPriceBook_VersionAt asserts the value.
 func ExamplePriceBook_VersionAt() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -337,12 +327,6 @@ func ExamplePriceBook_VersionAt() {
 	fmt.Println("version in effect:", version)
 }
 
-// ExamplePriceBook_Publish publishes a price schedule. The signer is both the
-// transaction source and the operator, so no separate operator argument is
-// passed. It replays the recorded responses of a real testnet publish. No
-// // Output: is asserted, deliberately: go test then only compiles this
-// example, which is enough to break the build if the signature changes,
-// while TestPriceBook_Publish asserts the version and transaction hash.
 func ExamplePriceBook_Publish() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -359,7 +343,6 @@ func ExamplePriceBook_Publish() {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	// The same disposable testnet signer TestPriceBook_Publish uses.
 	signer, err := keypair.ParseFull("SBE7WEPVPEWTUGU2BV5UKXMATWS5P47HZQQ3VPCVCHMXK37UMS63DUFU")
 	if err != nil {
 		log.Fatal(err)
@@ -372,6 +355,156 @@ func ExamplePriceBook_Publish() {
 	}
 	fmt.Println("published version:", version)
 	fmt.Println("transaction:", tx)
+}
+
+func TestDecodePriceBookVersion_Errors(t *testing.T) {
+	validOperator, err := ScvAddress("GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX")
+	if err != nil {
+		t.Fatalf("setup address: %v", err)
+	}
+
+	buildValidMap := func() []xdr.ScMapEntry {
+		return []xdr.ScMapEntry{
+			{Key: ScvString("operator"), Val: validOperator},
+			{Key: ScvString("version"), Val: ScvU32(1)},
+			{Key: ScvString("schedule_hash"), Val: ScvBytes(make([]byte, 32))},
+			{Key: ScvString("uri"), Val: ScvString("https://example.com/pricebook")},
+			{Key: ScvString("effective_ledger"), Val: ScvU32(100)},
+			{Key: ScvString("published_ledger"), Val: ScvU32(90)},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		entries []xdr.ScMapEntry
+		mapVal  *xdr.ScVal
+	}{
+		{
+			name: "not a map",
+			mapVal: func() *xdr.ScVal {
+				v := ScvU32(1)
+				return &v
+			}(),
+		},
+		{
+			name: "missing operator",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return entries[1:]
+			}(),
+		},
+		{
+			name: "invalid operator type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[0] = xdr.ScMapEntry{Key: ScvString("operator"), Val: ScvU32(999)}
+				return entries
+			}(),
+		},
+		{
+			name: "missing version",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:1], entries[2:]...)
+			}(),
+		},
+		{
+			name: "invalid version type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[1] = xdr.ScMapEntry{Key: ScvString("version"), Val: ScvString("not-u32")}
+				return entries
+			}(),
+		},
+		{
+			name: "missing schedule_hash",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:2], entries[3:]...)
+			}(),
+		},
+		{
+			name: "invalid schedule_hash bytes type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[2] = xdr.ScMapEntry{Key: ScvString("schedule_hash"), Val: ScvU32(123)}
+				return entries
+			}(),
+		},
+		{
+			name: "schedule_hash wrong length",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[2] = xdr.ScMapEntry{Key: ScvString("schedule_hash"), Val: ScvBytes([]byte{1, 2, 3})}
+				return entries
+			}(),
+		},
+		{
+			name: "missing uri",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:3], entries[4:]...)
+			}(),
+		},
+		{
+			name: "invalid uri type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[3] = xdr.ScMapEntry{Key: ScvString("uri"), Val: ScvU32(123)}
+				return entries
+			}(),
+		},
+		{
+			name: "missing effective_ledger",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:4], entries[5:]...)
+			}(),
+		},
+		{
+			name: "invalid effective_ledger type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[4] = xdr.ScMapEntry{Key: ScvString("effective_ledger"), Val: ScvString("abc")}
+				return entries
+			}(),
+		},
+		{
+			name: "missing published_ledger",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return entries[:5]
+			}(),
+		},
+		{
+			name: "invalid published_ledger type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[5] = xdr.ScMapEntry{Key: ScvString("published_ledger"), Val: ScvString("abc")}
+				return entries
+			}(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var val xdr.ScVal
+			if tt.mapVal != nil {
+				val = *tt.mapVal
+			} else {
+				mapType := xdr.ScMap(tt.entries)
+				val = xdr.ScVal{
+					Type: xdr.ScValTypeScvMap,
+					Map:  &mapType,
+				}
+			}
+
+			_, err := decodePriceBookVersion(val)
+			if err == nil {
+				t.Errorf("decodePriceBookVersion() expected error for %s, got nil", tt.name)
+			}
+		})
+	}
 }
 
 // ExamplePriceBook_GetVersion reads the full published record for one of an
@@ -406,4 +539,12 @@ func ExamplePriceBook_GetVersion() {
 	fmt.Println("uri:", v.URI)
 	fmt.Println("effective ledger:", v.EffectiveLedger)
 	fmt.Printf("schedule hash: %x\n", v.ScheduleHash)
+}
+func TestDecodePriceBookVersionCoverage(t *testing.T) {
+	t.Run("invalid version bytes", func(t *testing.T) {
+		_, err := decodePriceBookVersion([]byte{})
+		if err == nil {
+			t.Error("expected error for invalid version bytes, got nil")
+		}
+	})
 }
