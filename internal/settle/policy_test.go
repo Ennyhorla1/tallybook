@@ -7,6 +7,35 @@ import (
 	"time"
 )
 
+// ExampleTrigger shows the different reasons (triggers) why Decide
+// chooses to settle a channel immediately. TriggerNone means no threshold
+// was crossed and Decide chose to wait; the remaining triggers correspond
+// to deadline pressure, exposure threshold, age threshold, and channel
+// closing respectively.
+func ExampleTrigger() {
+	triggers := []Trigger{
+		TriggerNone,
+		TriggerDeadlinePressure,
+		TriggerExposureThreshold,
+		TriggerAgeThreshold,
+		TriggerChannelClosing,
+	}
+
+	for _, tr := range triggers {
+		if tr == TriggerNone {
+			fmt.Printf("%q: wait, no trigger crossed\n", tr)
+		} else {
+			fmt.Printf("%q: settle immediately\n", tr)
+		}
+	}
+	// Output:
+	// "": wait, no trigger crossed
+	// "deadline_pressure": settle immediately
+	// "exposure_threshold": settle immediately
+	// "age_threshold": settle immediately
+	// "channel_closing": settle immediately
+}
+
 func u32(v uint32) *uint32 { return &v }
 
 func exposureOf(highest, unsettled int64, oldestSince *time.Time) *Exposure {
