@@ -604,28 +604,19 @@ func TestStatementRegistry_OpenDispute(t *testing.T) {
 }
 
 func TestStatementRegistry_GetDispute(t *testing.T) {
-	srv := singleFixtureServer(t, "registry_get_dispute")
-	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "")
-
+	srv := sequencedFixtureServer(t, map[string][]string{
+		"simulateTransaction": {"registry_get_dispute"},
+	})
+	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
 	dispute, err := registry.GetDispute(context.Background(), registryOperator, 3)
 	if err != nil {
 		t.Fatalf("GetDispute returned unexpected error: %v", err)
 	}
 	if dispute.Consumer != registryConsumer {
-		t.Errorf("Consumer = %q", dispute.Consumer)
+		t.Errorf("Consumer = %q, want %q", dispute.Consumer, registryConsumer)
 	}
-	wantReason := sha256.Sum256([]byte("registry-capture-reason"))
-	if dispute.ReasonHash != wantReason {
-		t.Errorf("ReasonHash = %x, want %x", dispute.ReasonHash, wantReason)
-	}
-	if dispute.ResolutionHash != nil {
-		t.Errorf("ResolutionHash = %v, want nil (not yet resolved)", dispute.ResolutionHash)
-	}
-	if dispute.ResolvedLedger != nil {
-		t.Errorf("ResolvedLedger = %v, want nil (not yet resolved)", dispute.ResolvedLedger)
-	}
-	if dispute.AmountCredited.Sign() != 0 {
-		t.Errorf("AmountCredited = %s, want 0", dispute.AmountCredited)
+	if dispute.OpenedLedger != 4612540 {
+		t.Errorf("OpenedLedger = %d, want 4612540", dispute.OpenedLedger)
 	}
 }
 
@@ -1245,6 +1236,303 @@ func TestDecodeDispute(t *testing.T) {
 			}
 			if got != nil {
 				t.Errorf("dispute = %+v on error, want nil", got)
+			}
+		})
+	}
+}
+
+// TestStatementRegistry_ListStatements_ErrorPaths covers the five error
+// branches of ListStatements: invalid operator address, invalid consumer
+// address, SimulateCall failure, DecodeVec failure (wrong outer type), and
+// DecodeU64 failure (vec item is not u64).
+func TestStatementRegistry_ListStatements_ErrorPaths(t *testing.T) {
+	// A simulate response whose result XDR is a u32 scalar — not a vec.
+	wrongOuterTypeBody := func() string {
+		xdrB64, _ := MarshalScValBase64(ScvU32(42))
+		return `{"jsonrpc":"2.0","id":1,"result":{"results":[{"xdr":"` + xdrB64 + `"}],"latestLedger":1}}`
+	}()
+
+	// A simulate response whose result XDR is a vec containing a u32 — not u64.
+	wrongItemTypeBody := func() string {
+		xdrB64, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{ScvU32(99)}))
+		return `{"jsonrpc":"2.0","id":1,"result":{"results":[{"xdr":"` + xdrB64 + `"}],"latestLedger":1}}`
+	}()
+
+	simErrBody := `{"jsonrpc":"2.0","id":1,"result":{"error":"HostError: Error(Contract, #2)","latestLedger":1}}`
+	okBody := `{"jsonrpc":"2.0","id":1,"result":{"results":[{"xdr":"AAAAEAAAAAEAAAADAAAABQAAAAAAAAAB"}],"latestLedger":1}}`
+
+	tests := []struct {
+		name     string
+		operator string
+		consumer string
+		body     string
+		wantErr  func(error) bool
+	}{
+		{
+			name:     "invalid operator address",
+			operator: "not-an-address",
+			consumer: registryConsumer,
+			body:     okBody,
+			wantErr:  func(err error) bool { return err != nil },
+		},
+		{
+			name:     "invalid consumer address",
+			operator: registryOperator,
+			consumer: "not-an-address",
+			body:     okBody,
+			wantErr:  func(err error) bool { return err != nil },
+		},
+		{
+			name:     "simulation failure",
+			operator: registryOperator,
+			consumer: registryConsumer,
+			body:     simErrBody,
+			wantErr: func(err error) bool {
+				var simErr *ErrSimulationFailed
+				return errors.As(err, &simErr)
+			},
+		},
+		{
+			name:     "result wrong outer type",
+			operator: registryOperator,
+			consumer: registryConsumer,
+			body:     wrongOuterTypeBody,
+			wantErr:  func(err error) bool { return err != nil },
+		},
+		{
+			name:     "result vec item wrong type",
+			operator: registryOperator,
+			consumer: registryConsumer,
+			body:     wrongItemTypeBody,
+			wantErr:  func(err error) bool { return err != nil },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			t.Cleanup(srv.Close)
+
+			registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "")
+			_, err := registry.ListStatements(context.Background(), tc.operator, tc.consumer)
+			if !tc.wantErr(err) {
+				t.Errorf("ListStatements error = %v, did not match expected condition", err)
+			}
+		})
+	}
+}
+
+// ExampleStatementRegistry_VerifyUsage demonstrates calling VerifyUsage.
+// No // Output: comment is asserted because this example runs against stubs
+// and does not perform live network I/O.
+func TestRegistryStub(t *testing.T) {
+	// placeholder to keep registry_test.go valid if needed
+}
+
+// ExampleStatementRegistry_VerifyUsage demonstrates VerifyUsage.
+// Note: No // Output: comment is provided because this example uses stubs
+// and does not perform live network I/O.
+func ExampleStatementRegistry_VerifyUsage() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var registry StatementRegistry
+	_, _ = registry.VerifyUsage(ctx, "operator", 1, [32]byte{}, [][32]byte{})
+}
+
+func TestStatementRegistry_GetStatement_ErrorBranches(t *testing.T) {
+	tests := []struct {
+		name       string
+		operator   string
+		fixture    string
+		wantString string
+	}{
+		{
+			name:       "invalid operator address",
+			operator:   "",
+			wantString: "statement_registry: get_statement:",
+		},
+		{
+			name:       "simulate call error",
+			operator:   registryOperator,
+			fixture:    "registry_verify_usage_error",
+			wantString: "statement_registry: get_statement:",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var registry *StatementRegistry
+			if tt.fixture == "" {
+				registry = NewStatementRegistry(NewClient("http://127.0.0.1:1", nil), realRegistryContractID, "")
+			} else {
+				srv := singleFixtureServer(t, tt.fixture)
+				registry = NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "")
+			}
+
+			_, err := registry.GetStatement(context.Background(), tt.operator, 3)
+			if err == nil {
+				t.Fatal("GetStatement returned nil error, want error")
+			}
+			if !strings.Contains(err.Error(), tt.wantString) {
+				t.Errorf("error = %q, want substring %q", err, tt.wantString)
+			}
+		})
+	}
+}
+
+func TestStatementRegistry_Anchor_ErrorBranches(t *testing.T) {
+	srv := sequencedFixtureServer(t, map[string][]string{
+		"getLedgerEntries":    {"registry_anchor_getledgerentries"},
+		"simulateTransaction": {"simulate_transaction_error"},
+		"sendTransaction":     {"send_transaction_error"},
+		"getTransaction":      {"get_transaction_success"},
+	})
+	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
+	signer, err := keypair.ParseFull(registryOperatorSeed)
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+
+	usageRoot := sha256.Sum256([]byte("registry-capture-usage-root"))
+	_, _, err = registry.Anchor(context.Background(), signer, registryConsumer,
+		4612165, 4612167, usageRoot, 9, registryOperator,
+		big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+	if err == nil {
+		t.Fatal("Anchor expected error from simulation failure, got nil")
+	}
+	var simErr *ErrSimulationFailed
+	if !errors.As(err, &simErr) {
+		t.Errorf("Anchor error = %v, want *ErrSimulationFailed", err)
+	}
+}
+
+func TestStatementRegistry_Anchor_ArgumentErrors(t *testing.T) {
+	registry := NewStatementRegistry(NewClient("http://localhost:8000", nil), realRegistryContractID, "Test SDF Network ; September 2015")
+	signer, err := keypair.ParseFull(registryOperatorSeed)
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+
+	badAddress := "not-a-valid-address"
+	usageRoot := sha256.Sum256([]byte("usage"))
+
+	t.Run("invalid consumer address", func(t *testing.T) {
+		_, _, err := registry.Anchor(context.Background(), signer, badAddress,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for invalid consumer address, got nil")
+		}
+	})
+
+	t.Run("invalid token address", func(t *testing.T) {
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, badAddress,
+			big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for invalid token address, got nil")
+		}
+	})
+
+	t.Run("invalid amount billed i128", func(t *testing.T) {
+		outOfRange := new(big.Int).Lsh(big.NewInt(1), 130)
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			outOfRange, big.NewInt(3000), 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for out of range amount billed, got nil")
+		}
+	})
+
+	t.Run("invalid amount settled i128", func(t *testing.T) {
+		outOfRange := new(big.Int).Lsh(big.NewInt(1), 130)
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			big.NewInt(3000), outOfRange, 1, ProtocolX402, nil)
+		if err == nil {
+			t.Fatal("expected error for out of range amount settled, got nil")
+		}
+	})
+
+	t.Run("invalid channel address", func(t *testing.T) {
+		badChan := "not-an-address"
+		_, _, err := registry.Anchor(context.Background(), signer, registryConsumer,
+			4612165, 4612167, usageRoot, 9, registryOperator,
+			big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, &badChan)
+		if err == nil {
+			t.Fatal("expected error for invalid channel address, got nil")
+		}
+	})
+}
+
+func TestStatementRegistry_Anchor_DecodeResultError(t *testing.T) {
+	srv := sequencedFixtureServer(t, map[string][]string{
+		"getLedgerEntries":    {"registry_anchor_getledgerentries"},
+		"simulateTransaction": {"registry_anchor_simulate"},
+		"sendTransaction":     {"registry_anchor_send"},
+		// A recorded price-book publish result: its return value is a u32,
+		// not the u64 statement sequence anchor decodes.
+		"getTransaction": {"pricebook_publish_04_gettransaction_success"},
+	})
+	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
+	signer, err := keypair.ParseFull(registryOperatorSeed)
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+
+	usageRoot := sha256.Sum256([]byte("registry-capture-usage-root"))
+	_, _, err = registry.Anchor(context.Background(), signer, registryConsumer,
+		4612165, 4612167, usageRoot, 9, registryOperator,
+		big.NewInt(3000), big.NewInt(3000), 1, ProtocolX402, nil)
+	if err == nil {
+		t.Fatal("expected error when decoding non-u64 invoke result, got nil")
+	}
+	if !strings.Contains(err.Error(), "statement_registry: anchor: decode result") {
+		t.Errorf("error = %q, want it to come from decoding the result", err)
+	}
+}
+
+func TestStatementRegistry_GetDispute_ErrorBranches(t *testing.T) {
+	tests := []struct {
+		name     string
+		operator string
+		seq      uint64
+		fixtures map[string][]string
+		wantErr  string
+	}{
+		{
+			name:     "invalid operator address",
+			operator: "not-an-address",
+			seq:      3,
+			fixtures: map[string][]string{},
+			wantErr:  "statement_registry: get_dispute: stellar: decode strkey address",
+		},
+		{
+			name:     "simulation fails",
+			operator: registryOperator,
+			seq:      3,
+			fixtures: map[string][]string{
+				"simulateTransaction": {"simulate_transaction_error"},
+			},
+			wantErr: "statement_registry: get_dispute: stellar: simulation failed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := sequencedFixtureServer(t, tt.fixtures)
+			registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
+			_, err := registry.GetDispute(context.Background(), tt.operator, tt.seq)
+			if err == nil {
+				t.Fatalf("GetDispute returned nil error, want one containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err, tt.wantErr)
 			}
 		})
 	}

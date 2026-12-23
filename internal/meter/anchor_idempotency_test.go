@@ -6,16 +6,19 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/Tallybook-Org/tallybook/internal/merkle"
 	"github.com/Tallybook-Org/tallybook/internal/stellar"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// fakeStatementReader serves ListStatements from seqs (in order, as the
+// chain returns them) and GetStatement from statements. listErr and getErr
+// force the matching call to fail.
 type fakeStatementReader struct {
 	seqs       []uint64
 	statements map[uint64]*stellar.Statement
 	listErr    error
+	getErr     error
 }
 
 func (f *fakeStatementReader) ListStatements(context.Context, string, string) ([]uint64, error) {
@@ -26,6 +29,9 @@ func (f *fakeStatementReader) ListStatements(context.Context, string, string) ([
 }
 
 func (f *fakeStatementReader) GetStatement(_ context.Context, _ string, seq uint64) (*stellar.Statement, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
 	stmt, ok := f.statements[seq]
 	if !ok {
 		return nil, errors.New("statement_registry: get_statement: not found")
@@ -345,4 +351,95 @@ func TestReconcileAnchoring_ThenFreshAnchorPeriodSucceeds(t *testing.T) {
 	if status != "anchored" || seq == nil || *seq != 77 {
 		t.Errorf("period status/seq = %q/%v, want anchored/77", status, seq)
 	}
+}
+
+func TestReconcileAnchoring_CoverageBranches(t *testing.T) {
+	pool := testMeterPool(t)
+	anchorer := NewAnchorer(pool)
+	ctx := context.Background()
+
+	// Helper to set up a closed period with a submitting attempt. Each call
+	// inserts a request with its own seed, since request_id is unique.
+	var seed byte
+	setupSubmittingPeriod := func(t *testing.T) int64 {
+		t.Helper()
+		seed++
+		pid := insertClosedPeriod(t, pool, "x402", 1, 1000, 2000)
+		insertAnchorTestRequest(t, pool, pid, seed, 1, 100, 1, 1500)
+		_, err := anchorer.recordAttempt(ctx, pid)
+		if err != nil {
+			t.Fatalf("recordAttempt: %v", err)
+		}
+		return pid
+	}
+
+	t.Run("period_not_found", func(t *testing.T) {
+		reader := &fakeStatementReader{}
+		_, err := anchorer.ReconcileAnchoring(ctx, 999999, reader)
+		if err == nil {
+			t.Error("expected error for nonexistent period, got nil")
+		}
+	})
+
+	t.Run("no_active_attempt", func(t *testing.T) {
+		pid := insertClosedPeriod(t, pool, "x402", 1, 1000, 2000)
+		reader := &fakeStatementReader{}
+		res, err := anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Resolved {
+			t.Errorf("Resolved = true with no submitting attempt, want false")
+		}
+	})
+
+	t.Run("list_statements_error", func(t *testing.T) {
+		pid := setupSubmittingPeriod(t)
+		reader := &fakeStatementReader{
+			listErr: errors.New("rpc down"),
+		}
+		_, err := anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err == nil {
+			t.Error("expected error from ListStatements, got nil")
+		}
+	})
+
+	t.Run("get_statement_error_is_skipped", func(t *testing.T) {
+		pid := setupSubmittingPeriod(t)
+		reader := &fakeStatementReader{
+			seqs: []uint64{42},
+			statements: map[uint64]*stellar.Statement{
+				42: {Consumer: testConsumer, PeriodStart: 1000, PeriodEnd: 2000},
+			},
+			getErr: errors.New("fetch error"),
+		}
+		// A candidate that cannot be read is skipped, not fatal: with no
+		// other candidate, the attempt resolves as not anchored.
+		res, err := anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err != nil {
+			t.Fatalf("ReconcileAnchoring: %v", err)
+		}
+		if !res.Resolved || res.Anchored {
+			t.Errorf("result = %+v, want Resolved true and Anchored false", res)
+		}
+	})
+
+	t.Run("compute_usage_error_due_to_empty_period_or_corrupt", func(t *testing.T) {
+		// A closed period with no requests causes computeUsage to fail with ErrPeriodEmpty
+		pid := insertClosedPeriod(t, pool, "x402", 1, 1000, 2000)
+		_, err := anchorer.recordAttempt(ctx, pid)
+		if err != nil {
+			t.Fatalf("recordAttempt: %v", err)
+		}
+		reader := &fakeStatementReader{
+			seqs: []uint64{42},
+			statements: map[uint64]*stellar.Statement{
+				42: {Consumer: testConsumer, PeriodStart: 1000, PeriodEnd: 2000},
+			},
+		}
+		_, err = anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err == nil {
+			t.Error("expected error when computing usage for empty period during reconciliation, got nil")
+		}
+	})
 }

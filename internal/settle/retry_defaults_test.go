@@ -96,6 +96,16 @@ func TestRealSleep(t *testing.T) {
 			maxElapsed: 5 * time.Second,
 		},
 		{
+			// A negative delay is what a backoff computation that
+			// overshot its deadline hands over; time.NewTimer fires
+			// immediately for it, so realSleep must return nil at
+			// once rather than erroring or waiting.
+			name:       "negative delay returns at once",
+			ctx:        func(*testing.T) context.Context { return context.Background() },
+			d:          -time.Hour,
+			maxElapsed: 5 * time.Second,
+		},
+		{
 			name: "context already cancelled",
 			ctx: func(*testing.T) context.Context {
 				ctx, cancel := context.WithCancel(context.Background())

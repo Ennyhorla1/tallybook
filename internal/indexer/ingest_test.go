@@ -1,19 +1,20 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/Tallybook-Org/tallybook/internal/stellar"
 	"github.com/Tallybook-Org/tallybook/internal/store"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // testIndexerPool connects to the local docker-compose Postgres with every
@@ -659,4 +660,67 @@ func ExampleIngestor_Run() {
 	// Run returns once ctx is done: here when the timeout elapses, in
 	// production on SIGINT/SIGTERM.
 	<-done
+}
+
+func TestIngestor_Run_HonoursContextCancellation(t *testing.T) {
+	pool := testIndexerPool(t)
+	client := &fakeEventsSource{}
+	ix := newTestIngestor(t, pool, client)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		ix.Run(ctx, time.Hour)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// successfully returned immediately due to pre-cancelled context
+	case <-time.After(time.Second):
+		t.Fatal("Run blocked on a cancelled context")
+	}
+}
+
+func TestIngestor_Run_CoversTickerLoopAndErrorResilience(t *testing.T) {
+	pool := testIndexerPool(t)
+	client := &fakeEventsSource{
+		err: errors.New("transient rpc error"),
+	}
+	ix := newTestIngestor(t, pool, client)
+
+	var buf bytes.Buffer
+	prevDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError})))
+	defer slog.SetDefault(prevDefault)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		ix.Run(ctx, 2*time.Millisecond)
+		close(done)
+	}()
+
+	// Wait for multiple ticks to occur, fail, get logged, and continue looping
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+		// returned successfully
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after context cancellation")
+	}
+
+	if len(client.calls) < 2 {
+		t.Errorf("expected at least 2 tick attempts, got %d", len(client.calls))
+	}
+
+	if !strings.Contains(buf.String(), "indexer: tick failed") {
+		t.Errorf("expected tick error log, got logs: %s", buf.String())
+	}
 }

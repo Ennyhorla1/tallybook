@@ -636,3 +636,30 @@ func TestMigrate_LockAcquisitionFails(t *testing.T) {
 		t.Error("flanges was created without the migration lock")
 	}
 }
+
+// ExampleMigrate shows how a caller invokes Migrate with a context and a pool.
+//
+// No // Output: is asserted because Migrate performs I/O against a
+// live Postgres database and requires a running connection; this compile-only
+// example documents the call shape and verifies that the signature compiles
+// correctly without opening any real network or database connection.
+func ExampleMigrate() {
+	// Construct a context explicitly with a timeout, per CLAUDE.md §8.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Pass a nil pool for compile-checking the signature and call shape.
+	// In production, a valid *pgxpool.Pool is supplied here.
+	var pool *pgxpool.Pool
+
+	migrations := []Migration{
+		{
+			Version:  1,
+			Name:     "create_widgets",
+			Filename: "0001_create_widgets.sql",
+			SQL:      "CREATE TABLE widgets (id BIGSERIAL PRIMARY KEY);",
+		},
+	}
+
+	_, _ = Migrate(ctx, pool, migrations)
+}
