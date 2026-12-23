@@ -3,35 +3,17 @@ package meter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stellar/go-stellar-sdk/keypair"
 
-	"github.com/Tallybook-Org/tallybook/internal/merkle"
 	"github.com/Tallybook-Org/tallybook/internal/stellar"
+	"github.com/Tallybook-Org/tallybook/internal/merkle"
 )
 
-type fakeStatementReader struct {
-	seqs       []uint64
-	statements map[uint64]*stellar.Statement
-	listErr    error
-}
-
-func (f *fakeStatementReader) ListStatements(context.Context, string, string) ([]uint64, error) {
-	if f.listErr != nil {
-		return nil, f.listErr
-	}
-	return f.seqs, nil
-}
-
-func (f *fakeStatementReader) GetStatement(_ context.Context, _ string, seq uint64) (*stellar.Statement, error) {
-	stmt, ok := f.statements[seq]
-	if !ok {
-		return nil, errors.New("statement_registry: get_statement: not found")
-	}
-	return stmt, nil
-}
 
 func attemptStatus(t *testing.T, pool *pgxpool.Pool, periodID int64) (status string, count int) {
 	t.Helper()
@@ -345,4 +327,125 @@ func TestReconcileAnchoring_ThenFreshAnchorPeriodSucceeds(t *testing.T) {
 	if status != "anchored" || seq == nil || *seq != 77 {
 		t.Errorf("period status/seq = %q/%v, want anchored/77", status, seq)
 	}
+}
+type fakeStatementReader struct {
+	listErr error
+	getErr  error
+	stmts   map[uint64]*stellar.Statement
+}
+
+func (f *fakeStatementReader) ListStatements(_ context.Context, _, _ string) ([]uint64, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var seqs []uint64
+	for seq := range f.stmts {
+		seqs = append(seqs, seq)
+	}
+	return seqs, nil
+}
+
+func (f *fakeStatementReader) GetStatement(_ context.Context, _ string, seq uint64) (*stellar.Statement, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	stmt, ok := f.stmts[seq]
+	if !ok {
+		return nil, fmt.Errorf("statement %d not found", seq)
+	}
+	return stmt, nil
+}
+
+func insertRequest(t *testing.T, pool *pgxpool.Pool, periodID int64, consumer string, endpoint string, units uint64, amount int64) {
+	t.Helper()
+	requestID := [32]byte{1}
+	endpointHash := [32]byte{2}
+	_, err := pool.Exec(context.Background(),
+		`INSERT INTO requests (period_id, request_id, consumer, endpoint_hash, units, amount, ledger, price_version, timestamp)
+		 VALUES ($1, $2, $3, $4, $5, $6, 100, 1, now())`,
+		periodID, requestID[:], consumer, endpointHash[:], units, amount)
+	if err != nil {
+		t.Fatalf("insertRequest: %v", err)
+	}
+}
+
+func TestReconcileAnchoring_CoverageBranches(t *testing.T) {
+	pool := testMeterPool(t)
+	anchorer := NewAnchorer(pool)
+	ctx := context.Background()
+
+	// Helper to set up a closed period with a submitting attempt
+	setupSubmittingPeriod := func(t *testing.T) int64 {
+		t.Helper()
+		pid := insertClosedPeriod(t, pool, "x402", "", 1, 1000, 2000)
+		insertRequest(t, pool, pid, "x402", "", 1, 100)
+		_, err := anchorer.recordAttempt(ctx, pid)
+		if err != nil {
+			t.Fatalf("recordAttempt: %v", err)
+		}
+		return pid
+	}
+
+	t.Run("period_not_found", func(t *testing.T) {
+		reader := &fakeStatementReader{}
+		_, err := anchorer.ReconcileAnchoring(ctx, 999999, reader)
+		if err == nil {
+			t.Error("expected error for nonexistent period, got nil")
+		}
+	})
+
+	t.Run("no_active_attempt", func(t *testing.T) {
+		pid := insertClosedPeriod(t, pool, "x402", "", 1, 1000, 2000)
+		reader := &fakeStatementReader{}
+		res, err := anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Action != "no_active_attempt" {
+			t.Errorf("action = %q, want no_active_attempt", res.Action)
+		}
+	})
+
+	t.Run("list_statements_error", func(t *testing.T) {
+		pid := setupSubmittingPeriod(t)
+		reader := &fakeStatementReader{
+			listErr: errors.New("rpc down"),
+		}
+		_, err := anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err == nil {
+			t.Error("expected error from ListStatements, got nil")
+		}
+	})
+
+	t.Run("get_statement_error", func(t *testing.T) {
+		pid := setupSubmittingPeriod(t)
+		reader := &fakeStatementReader{
+			stmts: map[uint64]*stellar.Statement{
+				42: {Consumer: testConsumer, PeriodStart: 1000, PeriodEnd: 2000},
+			},
+			getErr: errors.New("fetch error"),
+		}
+		_, err := anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err == nil {
+			t.Error("expected error from GetStatement, got nil")
+		}
+	})
+
+	t.Run("compute_usage_error_due_to_empty_period_or_corrupt", func(t *testing.T) {
+		// A closed period with no requests causes computeUsage to fail with ErrPeriodEmpty
+		pid := insertClosedPeriod(t, pool, "x402", "", 1, 1000, 2000)
+		_, err := anchorer.recordAttempt(ctx, pid)
+		if err != nil {
+			t.Fatalf("recordAttempt: %v", err)
+		}
+		reader := &fakeStatementReader{
+			stmts: map[uint64]*stellar.Statement{
+				42: {Consumer: testConsumer, PeriodStart: 1000, PeriodEnd: 2000},
+			},
+		}
+		_, err = anchorer.ReconcileAnchoring(ctx, pid, reader)
+		if err == nil {
+			t.Error("expected error when computing usage for empty period during reconciliation, got nil")
+		}
+	})
 }

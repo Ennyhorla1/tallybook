@@ -461,6 +461,46 @@ func TestStatementRegistry_GetStatement_Resolved(t *testing.T) {
 	}
 }
 
+func TestStatementRegistry_GetStatement_ErrorBranches(t *testing.T) {
+	tests := []struct {
+		name       string
+		operator   string
+		fixture    string
+		wantString string
+	}{
+		{
+			name:       "invalid operator address",
+			operator:   "",
+			wantString: "statement_registry: get_statement:",
+		},
+		{
+			name:       "simulate call error",
+			operator:   registryOperator,
+			fixture:    "registry_verify_usage_error",
+			wantString: "statement_registry: get_statement:",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var registry *StatementRegistry
+			if tt.fixture == "" {
+				registry = NewStatementRegistry(NewClient("http://127.0.0.1:1", nil), realRegistryContractID, "")
+			} else {
+				srv := singleFixtureServer(t, tt.fixture)
+				registry = NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "")
+			}
+
+			_, err := registry.GetStatement(context.Background(), tt.operator, 3)
+			if err == nil {
+				t.Fatal("GetStatement returned nil error, want error")
+			}
+			if !strings.Contains(err.Error(), tt.wantString) {
+				t.Errorf("error = %q, want substring %q", err, tt.wantString)
+			}
+		})
+	}
+}
 func TestStatementRegistry_ListStatements(t *testing.T) {
 	srv := singleFixtureServer(t, "registry_list_statements")
 	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "")
