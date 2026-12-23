@@ -1,0 +1,6 @@
+{
+  "maintainers": ["ciscokwiz"],
+  "required_checks": ["malware-audit", "clamav-scan", "build-vet-staticcheck-test", "gate-selftest"],
+  "status_context": "auto-merge",
+  "merge_method": "merge"
+}
