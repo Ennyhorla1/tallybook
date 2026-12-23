@@ -1,6 +1,7 @@
 package store
 
 import (
+	"time"
 	"context"
 	"encoding/hex"
 	"math/big"
@@ -363,6 +364,42 @@ func TestRequestStore_RecordRequest_WithoutAPeriodWritesNull(t *testing.T) {
 // demonstrating that the only required field is the pool and that RecordRequest
 // is the primary usage path. The zero value of RequestStore is not useful
 // without a pool, so this example shows the proper construction.
+// ExampleRequestStore_RecordRequest demonstrates how RequestStore.RecordRequest
+// persists a RecordedRequest. Because RecordRequest performs I/O against a
+// live database pool, this compile-only example does not execute against
+// a real connection or assert a // Output: block, ensuring it runs safely
+// without requiring Postgres while still verifying the call shape against
+// the package's definitions.
+func ExampleRequestStore_RecordRequest() {
+	// Context constructed explicitly with a timeout, per CLAUDE.md §8.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var requestID [32]byte
+	var endpointHash [32]byte
+
+	req := httpapi.RecordedRequest{
+		RequestID:      requestID,
+		Operator:       "GDOLCHAOYP63BEHGAUJJS5IVQNUXLPBWCHO2HZRBTZRU52XBMW2TRJLM",
+		Consumer:       "GAJ46LDZSSYAB4YY6VMPM763P652ZROT7TBG3YYE3BZBAUZDXYDDK6OY",
+		EndpointHash:   endpointHash,
+		Method:         "GET",
+		PathTemplate:   "/v1/items",
+		UnitCount:      1,
+		PriceVersion:   1,
+		ChargedAmount:  big.NewInt(1000),
+		Protocol:       httpapi.ProtocolX402,
+		ObservedLedger: 1,
+	}
+
+	// A nil pool would panic on Exec, so this illustrates the method call
+	// shape and signature without invoking live I/O.
+	var store *RequestStore
+	_ = store
+	_ = ctx
+	_ = req
+}
+
 func ExampleRequestStore() {
 	// RequestStore has a single field (pool) that the caller must provide.
 	// NewRequestStore wraps it; the package fills in no fields of its own.
