@@ -130,6 +130,56 @@ func TestBuildCommitment_RejectsNilAmount(t *testing.T) {
 // InvokeAndSubmit) is the same code already exercised live by
 // pricebook_test.go and registry_test.go.
 
+func TestChannel_RefundWaitingPeriod_Errors(t *testing.T) {
+	tests := []struct {
+		name    string
+		server  *httptest.Server
+		wantErr string
+	}{
+		{
+			name: "simulation failure",
+			server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK,
+				)
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Simulation failed"}}`))
+			})),
+			wantErr: "channel: refund_waiting_period",
+		},
+		{
+			name: "decode failure",
+			server: simulateResultServer(t, "AAAAAA=="),
+			wantErr: "channel: refund_waiting_period: decode result",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer tt.server.Close()
+			c := NewChannel(NewClient(tt.server.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
+			_, err := c.RefundWaitingPeriod(context.Background())
+			if err == nil {
+				t.Fatal("RefundWaitingPeriod returned nil error, want error")
+			}
+			if got := err.Error(); len(got) == 0 || !contains(got, tt.wantErr) {
+				t.Errorf("RefundWaitingPeriod error = %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || searchString(s, substr))
+}
+
+func searchString(s, substr string) bool {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}
+
 func TestChannel_Getters(t *testing.T) {
 	from := "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
 	to := "GCWV2YQTXWP72QTU5YX5FM237RCHY6REV6BL6TKBEFCQ5R2QCTX67VUG"
