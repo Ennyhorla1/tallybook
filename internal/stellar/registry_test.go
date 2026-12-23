@@ -285,6 +285,64 @@ func validStatementScVal(t *testing.T) xdr.ScVal {
 	})
 }
 
+func TestStatementRegistry_GetDispute(t *testing.T) {
+	srv := sequencedFixtureServer(t, map[string][]string{
+		"simulateTransaction": {"registry_get_dispute"},
+	})
+	registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
+	dispute, err := registry.GetDispute(context.Background(), registryOperator, 3)
+	if err != nil {
+		t.Fatalf("GetDispute returned unexpected error: %v", err)
+	}
+	if dispute.Consumer != registryConsumer {
+		t.Errorf("Consumer = %q, want %q", dispute.Consumer, registryConsumer)
+	}
+	if dispute.OpenedLedger != 4612503 {
+		t.Errorf("OpenedLedger = %d, want 4612503", dispute.OpenedLedger)
+	}
+}
+
+func TestStatementRegistry_GetDispute_ErrorBranches(t *testing.T) {
+	tests := []struct {
+		name     string
+		operator string
+		seq      uint64
+		fixtures map[string][]string
+		wantErr  string
+	}{
+		{
+			name:     "invalid operator address",
+			operator: "not-an-address",
+			seq:      3,
+			fixtures: map[string][]string{},
+			wantErr:  "statement_registry: get_dispute: decode strkey address",
+		},
+		{
+			name:     "simulation fails",
+			operator: registryOperator,
+			seq:      3,
+			fixtures: map[string][]string{
+				"simulateTransaction": {"simulate_transaction_error"},
+			},
+			wantErr:  "statement_registry: get_dispute: simulate transaction",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := sequencedFixtureServer(t, tt.fixtures)
+			registry := NewStatementRegistry(NewClient(srv.URL, nil), realRegistryContractID, "Test SDF Network ; September 2015")
+			_, err := registry.GetDispute(context.Background(), tt.operator, tt.seq)
+			if err == nil {
+				t.Fatalf("GetDispute returned nil error, want one containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestDecodeStatement_ErrorBranches(t *testing.T) {
 	tests := []struct {
 		name  string

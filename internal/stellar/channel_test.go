@@ -9,11 +9,12 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net/http"
+"net/http"
 	"net/http/httptest"
 	"strings"
 	"time"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 
@@ -1018,3 +1019,4 @@ func ExampleChannel_Withdrawn() {
 	}
 	fmt.Println("total withdrawn:", withdrawn)
 }
+func TestChannel_ReadAddress_Branches(t *testing
