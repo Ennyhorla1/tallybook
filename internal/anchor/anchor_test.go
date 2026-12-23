@@ -3,31 +3,21 @@ package anchor
 import (
 	"context"
 	"errors"
-	"testing"
-	"time"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"testing"
+	"time"
+
 	"github.com/Tallybook-Org/tallybook/internal/meter"
 	"github.com/Tallybook-Org/tallybook/internal/stellar"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stellar/go-stellar-sdk/keypair"
 )
-
-
-func periodStatus(t *testing.T, pool *pgxpool.Pool, periodID int64) string {
-	t.Helper()
-	var status string
-	if err := pool.QueryRow(context.Background(), `SELECT status FROM periods WHERE id = $1`, periodID).
-		Scan(&status); err != nil {
-		t.Fatalf("query period status: %v", err)
-	}
-	return status
-}
 
 const (
 	testOperator = "GDOLCHAOYP63BEHGAUJJS5IVQNUXLPBWCHO2HZRBTZRU52XBMW2TRJLM"
@@ -246,27 +236,14 @@ func testSigner(t *testing.T) *keypair.Full {
 	return signer
 }
 
-func init() {}
-
-func TestDriver_Run_NilContextOrNilInterval(t *testing.T) {
-	pool := testPool(t)
-	defer pool.Close()
-	d, err := NewDriver(Config{
-		Anchorer: meter.NewAnchorer(pool),
-		Registry: &fakeSubmitter{},
-		Signer:   testSigner(t),
-		Token:    testToken,
-		Pool:     pool,
-	})
-	if err != nil {
-		t.Fatalf("NewDriver: %v", err)
+func periodStatus(t *testing.T, pool *pgxpool.Pool, periodID int64) string {
+	t.Helper()
+	var status string
+	if err := pool.QueryRow(context.Background(), `SELECT status FROM periods WHERE id = $1`, periodID).
+		Scan(&status); err != nil {
+		t.Fatalf("query period status: %v", err)
 	}
-	// Should return immediately without panicking when context is nil or already cancelled
-	d.Run(nil, time.Second)
-	
-	cancelledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	d.Run(cancelledCtx, 0)
+	return status
 }
 
 // TestDriver_AnchorDue_X402 covers the per-request protocols: the
@@ -753,6 +730,38 @@ func TestDriver_AnchorDue_OneFailureDoesNotStopTheRest(t *testing.T) {
 	}
 }
 
+func init() {}
+
+// TestDriver_Run_ReturnsOnCancelledContext asserts that Run returns at once
+// when its context is already cancelled.
+func TestDriver_Run_ReturnsOnCancelledContext(t *testing.T) {
+	pool := testPool(t)
+	defer pool.Close()
+	d, err := NewDriver(Config{
+		Anchorer: meter.NewAnchorer(pool),
+		Registry: &fakeSubmitter{},
+		Signer:   testSigner(t),
+		Token:    testToken,
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		d.Run(cancelledCtx, time.Hour)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return on a cancelled context")
+	}
+}
+
 func TestDriver_Run_HonoursCancellationAndTicks(t *testing.T) {
 	pool := testPool(t)
 	defer pool.Close()
@@ -816,4 +825,3 @@ func TestDriver_Run_ContinuesAfterIterationError(t *testing.T) {
 	// Run should not crash or exit early on error; it should continue ticking until cancelled.
 	d.Run(ctx, 5*time.Millisecond)
 }
-

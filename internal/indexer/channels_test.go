@@ -6,9 +6,8 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/stellar/go-stellar-sdk/xdr"
-
 	"github.com/Tallybook-Org/tallybook/internal/stellar"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 // The channels' own bindings (internal/stellar/channel.go) note that no

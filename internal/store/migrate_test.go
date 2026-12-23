@@ -159,33 +159,6 @@ func TestParseMigrations_EmptyDirReturnsErrNoMigrations(t *testing.T) {
 	}
 }
 
-// ExampleMigrate shows how a caller invokes Migrate with a context and a pool.
-//
-// No // Output: is asserted because Migrate performs I/O against a
-// live Postgres database and requires a running connection; this compile-only
-// example documents the call shape and verifies that the signature compiles
-// correctly without opening any real network or database connection.
-func ExampleMigrate() {
-	// Construct a context explicitly with a timeout, per CLAUDE.md §8.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Pass a nil pool for compile-checking the signature and call shape.
-	// In production, a valid *pgxpool.Pool is supplied here.
-	var pool *pgxpool.Pool
-
-	migrations := []Migration{
-		{
-			Version:  1,
-			Name:     "create_widgets",
-			Filename: "0001_create_widgets.sql",
-			SQL:      "CREATE TABLE widgets (id BIGSERIAL PRIMARY KEY);",
-		},
-	}
-
-	_, _ = Migrate(ctx, pool, migrations)
-}
-
 func TestMigrate_AppliesInOrderAndIsIdempotent(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -225,23 +198,6 @@ func TestMigrate_AppliesInOrderAndIsIdempotent(t *testing.T) {
 	if len(applied) != 0 {
 		t.Errorf("Migrate re-applied %d migrations, want 0", len(applied))
 	}
-}
-
-// ExampleMigrate demonstrates how to call Migrate with an in-memory migration set
-// and a test pool. It is compile-checked against the package's existing test stubs
-// rather than a live dependency, with a context constructed explicitly with a
-// timeout per CLAUDE.md §8.
-//
-// No // Output: is asserted because the migration runner performs I/O and modifies
-// database state, so the example's purpose is compile-checking and call-shape
-// documentation rather than output capture.
-func ExampleMigrate() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	_ = ctx
-	_ = Migrate
-	_ = Migration{}
 }
 
 func TestMigrate_StopsAtFirstFailureAndLeavesPriorMigrationsApplied(t *testing.T) {
@@ -679,4 +635,31 @@ func TestMigrate_LockAcquisitionFails(t *testing.T) {
 	if exists {
 		t.Error("flanges was created without the migration lock")
 	}
+}
+
+// ExampleMigrate shows how a caller invokes Migrate with a context and a pool.
+//
+// No // Output: is asserted because Migrate performs I/O against a
+// live Postgres database and requires a running connection; this compile-only
+// example documents the call shape and verifies that the signature compiles
+// correctly without opening any real network or database connection.
+func ExampleMigrate() {
+	// Construct a context explicitly with a timeout, per CLAUDE.md §8.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Pass a nil pool for compile-checking the signature and call shape.
+	// In production, a valid *pgxpool.Pool is supplied here.
+	var pool *pgxpool.Pool
+
+	migrations := []Migration{
+		{
+			Version:  1,
+			Name:     "create_widgets",
+			Filename: "0001_create_widgets.sql",
+			SQL:      "CREATE TABLE widgets (id BIGSERIAL PRIMARY KEY);",
+		},
+	}
+
+	_, _ = Migrate(ctx, pool, migrations)
 }

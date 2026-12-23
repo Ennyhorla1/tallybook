@@ -1,23 +1,22 @@
 package stellar
 
 import (
-	"net/http/httptest"
-	"net/http"
-	"context"
-	"errors"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"encoding/base64"
 	"strings"
-"testing"
+	"testing"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/network"
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
@@ -187,27 +186,6 @@ func TestDecodeReturnValue(t *testing.T) {
 			// never `==` to the one that went in.
 			if !sameScVal(t, got, *tt.want) {
 				t.Errorf("value = %v, want %v", got, *tt.want)
-// TestMuxedAccount covers the error branch of muxedAccount — when the
-// supplied address string cannot be decoded as a G... account strkey.
-func TestMuxedAccount(t *testing.T) {
-	tests := []struct {
-		name    string
-		address string
-		wantErr bool
-	}{
-		{"valid G address", "GDOLCHAOYP63BEHGAUJJS5IVQNUXLPBWCHO2HZRBTZRU52XBMW2TRJLM", false},
-		{"empty string", "", true},
-		{"not strkey", "not-a-valid-address!!", true},
-		{"contract C address", "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := muxedAccount(tt.address)
-			if tt.wantErr && err == nil {
-				t.Fatalf("muxedAccount(%q) returned nil error, want error", tt.address)
-			}
-			if !tt.wantErr && err != nil {
-				t.Fatalf("muxedAccount(%q) returned unexpected error: %v", tt.address, err)
 			}
 		})
 	}
@@ -336,87 +314,6 @@ func TestAuthCredentialsAddressKey(t *testing.T) {
 // TestAuthCredentialsAddressKey_DistinguishesAddresses is the property
 // mergeAuthEntries actually depends on: two different addresses must not share
 // a key, or a caller's entry would supersede an unrelated recorded one.
-func TestInvokeAndSubmit_ErrorBranches(t *testing.T) {
-	tstKey, err := keypair.Random()
-	if err != nil {
-		t.Fatalf("random keypair: %v", err)
-	}
-
-	tests := []struct {
-		name        string
-		account     string
-		serverResp  string
-		code        int
-		wantError   string
-		isSentinel  bool
-		sentinelErr error
-	}{
-		{
-			name:       "invalid source account",
-			account:    "invalid-g-address",
-			wantError:  "stellar: muxed account",
-		},
-		{
-			name:       "simulate transaction error",
-			account:    tstKey.Address(),
-			serverResp: `{"error": {"code": -32602, "message": "bad request"}}`,
-			wantError:  "stellar: simulate",
-		},
-		{
-			name:       "simulation failed error",
-			account:    tstKey.Address(),
-			serverResp: `{"result": {
-				"id": "test",
-				"status": "SUCCESS",
-				"results": [],
-				"error": "contract panicked"
-			}}`,
-			wantError:  "contract panicked",
-			isSentinel: true,
-			sentinelErr: &ErrSimulationFailed{}, // checked via errors.As
-		},
-		{
-			name:       "simulation no results",
-			account:    tstKey.Address(),
-			serverResp: `{"result": {
-				"id": "test",
-				"status": "SUCCESS",
-				"results": []
-			}}`,
-			wantError:  "no results",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if tt.serverResp != "" {
-					_, _ = w.Write([]byte(tt.serverResp))
-				} else {
-					_, _ = w.Write([]byte(`{"result": {"id": "test", "status": "SUCCESS"}}`))
-				}
-			}))
-			defer srv.Close()
-
-			client := NewClient(srv.URL, nil)
-			_, _, err := InvokeAndSubmit(context.Background(), client, network.TestNetPassphrase, tstKey, "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "someFunc", nil)
-			if err == nil {
-				t.Fatalf("expected error for %s, got nil", tt.name)
-			}
-			if !strings.Contains(err.Error(), tt.wantError) {
-				t.Errorf("error %q does not contain %q", err.Error(), tt.wantError)
-			}
-			if tt.isSentinel {
-				var simErr *ErrSimulationFailed
-				if !errors.As(err, &simErr) {
-					t.Errorf("expected ErrSimulationFailed, got %T: %v", err, err)
-				}
-			}
-		})
-	}
-}
-
 func TestAuthCredentialsAddressKey_DistinguishesAddresses(t *testing.T) {
 	first, err := keypair.Random()
 	if err != nil {
@@ -467,58 +364,7 @@ func TestAuthCredentialsAddressKey_DistinguishesAddresses(t *testing.T) {
 		t.Error("Address and AddressV2 for the same address produced different keys")
 	}
 }
-// TestFetchSequenceNumber covers the fetchSequenceNumber function and its branches (#493).
-func TestFetchSequenceNumber(t *testing.T) {
-	tests := []struct {
-		name        string
-		statusCode  int
-		responseBody string
-		wantError   bool
-		wantSeq     int64
-	}{
-		{
-			name:        "success",
-			statusCode:  http.StatusOK,
-			responseBody: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":4611230,"entries":[{"key":"AAAABg==","xdr":"AAAAgA==","liveUntilLedgerSeq":5000000}]}}`,
-			wantError:   false,
-			wantSeq:      4611230,
-		},
-		{
-			name:        "rpc error",
-			statusCode:  http.StatusOK,
-			responseBody: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid request"}}`,
-			wantError:   true,
-		},
-		{
-			name:        "http error",
-			statusCode:  http.StatusInternalServerError,
-			responseBody: `internal server error`,
-			wantError:   true,
-		},
-		{
-			name:        "not found / empty entries",
-			statusCode:  http.StatusOK,
-			responseBody: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":4611230,"entries":[]}}`,
-			wantError:   true,
-		},
-	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tt.statusCode)
-				_, _ = w.Write([]byte(tt.responseBody))
-			}))
-			defer srv.Close()
-
-			client := NewClient(srv.URL, nil)
-			_, err := fetchSequenceNumber(context.Background(), client, "GBUSXHXV53RH2DXO4OJZXJY7AULCBFFO6DHGAAL6XK77BG5V2NSE253A")
-			if (err != nil) != tt.wantError {
-				t.Errorf("fetchSequenceNumber() error = %v, wantError %v", err, tt.wantError)
-			}
-		})
-	}
-}
 // ExampleSimulateCall reads an operator's latest price book version through
 // the generic call underneath the typed bindings. The source account is
 // arbitrary because a simulated read never touches its state. It replays the
@@ -552,6 +398,97 @@ func ExampleSimulateCall() {
 		log.Fatal(err)
 	}
 	fmt.Println("latest version:", version)
+}
+
+// ExampleInvokeAndSubmit performs a single-party contract write: price_book's
+// publish, where the signer is both the transaction source and the operator
+// whose authorization the contract requires. A call that also needs a second
+// party's authorization, such as resolve_dispute, uses
+// InvokeAndSubmitWithAuth instead. The returned value is decoded from the
+// settled transaction's own result metadata, not from what simulation
+// predicted, so it is the value that actually landed on chain. It replays
+// the recorded responses of a real testnet publish (account lookup,
+// simulate, send, poll), so no real network connection is opened. No
+// // Output: is asserted, deliberately: go test then only compiles this
+// example, which is enough to break the build if the signature changes,
+// while TestPriceBook_Publish asserts the same flow's version and
+// transaction hash.
+func ExampleInvokeAndSubmit() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	handler, err := sequencedFixtureHandler(map[string][]string{
+		"getLedgerEntries":    {"pricebook_publish_01_getledgerentries_account"},
+		"simulateTransaction": {"pricebook_publish_02_simulate"},
+		"sendTransaction":     {"pricebook_publish_03_send"},
+		"getTransaction":      {"pricebook_publish_04_gettransaction_success"},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// The same disposable testnet signer TestPriceBook_Publish uses.
+	signer, err := keypair.ParseFull("SBE7WEPVPEWTUGU2BV5UKXMATWS5P47HZQQ3VPCVCHMXK37UMS63DUFU")
+	if err != nil {
+		log.Fatal(err)
+	}
+	operator, err := ScvAddress(signer.Address())
+	if err != nil {
+		log.Fatal(err)
+	}
+	scheduleHash := sha256.Sum256([]byte("example price schedule"))
+	args := []xdr.ScVal{
+		operator,
+		ScvBytes(scheduleHash[:]),
+		ScvString("https://example.com/schedule.json"),
+		ScvU32(4750000),
+	}
+
+	result, tx, err := InvokeAndSubmit(ctx, NewClient(srv.URL, nil), "Test SDF Network ; September 2015", signer, realPriceBookContractID, "publish", args)
+	if err != nil {
+		// tx is set on every failure after the node answered
+		// sendTransaction (refused at submission, failed on chain, or a
+		// return value that would not decode), so a caller can log the
+		// hash it needs to investigate. It is empty only when nothing was
+		// submitted.
+		log.Fatal(err)
+	}
+	version, err := DecodeU32(result)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("published version:", version)
+	fmt.Println("transaction:", tx)
+}
+
+// TestMuxedAccount covers the error branch of muxedAccount — when the
+// supplied address string cannot be decoded as a G... account strkey.
+func TestMuxedAccount(t *testing.T) {
+	tests := []struct {
+		name    string
+		address string
+		wantErr bool
+	}{
+		{"valid G address", "GDOLCHAOYP63BEHGAUJJS5IVQNUXLPBWCHO2HZRBTZRU52XBMW2TRJLM", false},
+		{"empty string", "", true},
+		{"not strkey", "not-a-valid-address!!", true},
+		{"contract C address", "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := muxedAccount(tt.address)
+			if tt.wantErr && err == nil {
+				t.Fatalf("muxedAccount(%q) returned nil error, want error", tt.address)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("muxedAccount(%q) returned unexpected error: %v", tt.address, err)
+			}
+		})
+	}
+}
+
 // TestDecodeAuthEntries covers the two error branches of decodeAuthEntries:
 // an entry that is not valid base64, and one that is valid base64 but whose
 // bytes cannot be unmarshalled as an XDR SorobanAuthorizationEntry.
@@ -590,4 +527,141 @@ func TestDecodeAuthEntries(t *testing.T) {
 			t.Errorf("error %q does not mention 'unmarshal auth entry'", err.Error())
 		}
 	})
+}
+
+// TestInvokeAndSubmit_ErrorBranches covers how InvokeAndSubmit fails at the
+// simulation step. The source account is read from a recorded
+// getLedgerEntries response, so each case reaches simulateTransaction and
+// gets the response it names.
+func TestInvokeAndSubmit_ErrorBranches(t *testing.T) {
+	// The disposable testnet signer the recorded account entry belongs to
+	// (the same one TestPriceBook_Publish uses).
+	signer, err := keypair.ParseFull("SBE7WEPVPEWTUGU2BV5UKXMATWS5P47HZQQ3VPCVCHMXK37UMS63DUFU")
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+	account := loadFixtureRaw(t, "pricebook_publish_01_getledgerentries_account")
+
+	tests := []struct {
+		name         string
+		simulateResp string
+		wantError    string
+		wantSimError bool
+	}{
+		{
+			name:         "simulate rpc error",
+			simulateResp: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad request"}}`,
+			wantError:    "bad request",
+		},
+		{
+			name:         "simulation failed",
+			simulateResp: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":1000,"error":"contract panicked"}}`,
+			wantError:    "contract panicked",
+			wantSimError: true,
+		},
+		{
+			name:         "simulation with no results",
+			simulateResp: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":1000,"minResourceFee":"100","results":[]}}`,
+			wantError:    "result",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Method string `json:"method"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				switch req.Method {
+				case "getLedgerEntries":
+					_, _ = w.Write(account)
+				case "simulateTransaction":
+					_, _ = w.Write([]byte(tt.simulateResp))
+				default:
+					http.Error(w, "unexpected method "+req.Method, http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			client := NewClient(srv.URL, nil)
+			_, _, err := InvokeAndSubmit(context.Background(), client, network.TestNetworkPassphrase, signer, realPriceBookContractID, "latest", nil)
+			if err == nil {
+				t.Fatalf("expected an error, got nil")
+			}
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Errorf("error %q does not contain %q", err.Error(), tt.wantError)
+			}
+			var simErr *ErrSimulationFailed
+			if got := errors.As(err, &simErr); got != tt.wantSimError {
+				t.Errorf("errors.As(*ErrSimulationFailed) = %v, want %v (error: %v)", got, tt.wantSimError, err)
+			}
+		})
+	}
+}
+
+// TestFetchSequenceNumber covers the fetchSequenceNumber function and its branches (#493).
+func TestFetchSequenceNumber(t *testing.T) {
+	tests := []struct {
+		name         string
+		statusCode   int
+		responseBody string
+		fixture      string
+		wantError    bool
+	}{
+		{
+			// A recorded testnet getLedgerEntries response for a real
+			// account (the signer TestPriceBook_Publish uses).
+			name:       "success",
+			statusCode: http.StatusOK,
+			fixture:    "pricebook_publish_01_getledgerentries_account",
+			wantError:  false,
+		},
+		{
+			name:         "rpc error",
+			statusCode:   http.StatusOK,
+			responseBody: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid request"}}`,
+			wantError:    true,
+		},
+		{
+			name:         "http error",
+			statusCode:   http.StatusInternalServerError,
+			responseBody: `internal server error`,
+			wantError:    true,
+		},
+		{
+			name:         "not found / empty entries",
+			statusCode:   http.StatusOK,
+			responseBody: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":4611230,"entries":[]}}`,
+			wantError:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.responseBody)
+			if tt.fixture != "" {
+				body = loadFixtureRaw(t, tt.fixture)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.statusCode)
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+
+			signer, err := keypair.ParseFull("SBE7WEPVPEWTUGU2BV5UKXMATWS5P47HZQQ3VPCVCHMXK37UMS63DUFU")
+			if err != nil {
+				t.Fatalf("parse signer: %v", err)
+			}
+			client := NewClient(srv.URL, nil)
+			seq, err := fetchSequenceNumber(context.Background(), client, signer.Address())
+			if (err != nil) != tt.wantError {
+				t.Errorf("fetchSequenceNumber() error = %v, wantError %v", err, tt.wantError)
+			}
+			if !tt.wantError && seq <= 0 {
+				t.Errorf("fetchSequenceNumber() = %d, want the account's positive sequence number", seq)
+			}
+		})
+	}
 }

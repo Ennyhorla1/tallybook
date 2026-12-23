@@ -1,32 +1,21 @@
 package stellar
 
 import (
-	"errors"
-	"testing"
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
-"net/http"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"testing"
 	"time"
+
 	"github.com/stellar/go-stellar-sdk/keypair"
-	"github.com/stellar/go-stellar-sdk/xdr"
 )
-
-
-// TestReadI128Errors exercises readI128 with invalid inputs.
-func TestReadI128Errors(t *testing.T) {
-	t.Run("truncated data", func(t *testing.T) {
-		_, err := readI128([]byte{0x01})
-		if err == nil {
-			t.Errorf("expected error for truncated i128 data, got nil")
-		}
-	})
-}
 
 // TestBuildCommitment_MatchesIndependentDerivation checks BuildCommitment's
 // output against a value derived from scratch in Python directly against
@@ -102,8 +91,8 @@ func TestBuildCommitment_DiffersByAmountChannelAndNetwork(t *testing.T) {
 		if hex.EncodeToString(other) == hex.EncodeToString(base) {
 			t.Errorf("BuildCommitment did not vary by %s", name)
 		}
-		}
 	}
+}
 
 func TestBuildCommitment_RejectsInvalidContractID(t *testing.T) {
 	_, err := BuildCommitment("not-a-contract-address", "Test SDF Network ; September 2015", big.NewInt(1))
@@ -130,56 +119,6 @@ func TestBuildCommitment_RejectsNilAmount(t *testing.T) {
 // response-decoding — the RPC round trip itself (SimulateCall,
 // InvokeAndSubmit) is the same code already exercised live by
 // pricebook_test.go and registry_test.go.
-
-func TestChannel_RefundWaitingPeriod_Errors(t *testing.T) {
-	tests := []struct {
-		name    string
-		server  *httptest.Server
-		wantErr string
-	}{
-		{
-			name: "simulation failure",
-			server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK,
-				)
-				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Simulation failed"}}`))
-			})),
-			wantErr: "channel: refund_waiting_period",
-		},
-		{
-			name: "decode failure",
-			server: simulateResultServer(t, "AAAAAA=="),
-			wantErr: "channel: refund_waiting_period: decode result",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			defer tt.server.Close()
-			c := NewChannel(NewClient(tt.server.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
-			_, err := c.RefundWaitingPeriod(context.Background())
-			if err == nil {
-				t.Fatal("RefundWaitingPeriod returned nil error, want error")
-			}
-			if got := err.Error(); len(got) == 0 || !contains(got, tt.wantErr) {
-				t.Errorf("RefundWaitingPeriod error = %v, want substring %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || searchString(s, substr))
-}
-
-func searchString(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
-}
 
 func TestChannel_Getters(t *testing.T) {
 	from := "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
@@ -295,51 +234,6 @@ func TestChannel_Getters(t *testing.T) {
 				if got != tt.want {
 					t.Errorf("%s = %v, want %v", tt.name, got, tt.want)
 				}
-			}
-		})
-	}
-}
-
-func TestChannel_ReadI128_Errors(t *testing.T) {
-	// We test readI128 errors via the getters that invoke it (Deposited, Balance, Withdrawn).
-	tests := []struct {
-		name     string
-		function func(*Channel) (any, error)
-		respXDR  func() (string, error)
-		wantErr  string
-	}{
-		{
-			name:     "WrongType",
-			function: func(c *Channel) (any, error) { return c.Deposited(context.Background()) },
-			respXDR:  func() (string, error) { return MarshalScValBase64(ScvU32(42)) },
-			wantErr:  "scval is not an i128",
-		},
-		{
-			name:     "BadIntBytes",
-			function: func(c *Channel) (any, error) { return c.Balance(context.Background()) },
-			respXDR: func() (string, error) {
-				// Construct an invalid i128 ScVal where internal bytes length is wrong
-				return MarshalScValBase64(ScvU32(1))
-			},
-			wantErr: "scval is not an i128",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			xdrVal, err := tt.respXDR()
-			if err != nil {
-				t.Fatalf("build response xdr: %v", err)
-			}
-			srv := simulateResultServer(t, xdrVal)
-			channel := NewChannel(NewClient(srv.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
-
-			_, err = tt.function(channel)
-			if err == nil {
-				t.Fatalf("%s expected error containing %q, got nil", tt.name, tt.wantErr)
-			}
-			if !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("%s error = %q, want error containing %q", tt.name, err, tt.wantErr)
 			}
 		})
 	}
@@ -823,16 +717,6 @@ func ExampleChannel_Settle() {
 	}
 	fmt.Println("settle submitted:", hash)
 }
-func TestReadI128Coverage(t *testing.T) {
-	t.Run("invalid input", func(t *testing.T) {
-		// Exercise readI128 error branches if accessible or via channel methods
-		var buf []byte
-		_, err := readI128(buf)
-		if err == nil {
-			t.Error("expected error for empty buffer, got nil")
-		}
-	})
-}
 
 // ExampleChannel_To reads the recipient's address: the account whose
 // signature Settle and Close require, so a settler can confirm its own
@@ -1019,4 +903,144 @@ func ExampleChannel_Withdrawn() {
 	}
 	fmt.Println("total withdrawn:", withdrawn)
 }
-func TestChannel_ReadAddress_Branches(t *testing
+
+// TestReadI128Errors covers readI128's decode branch: the simulation
+// succeeds but returns a value that is not an i128.
+func TestReadI128Errors(t *testing.T) {
+	notI128, err := MarshalScValBase64(ScvU32(7))
+	if err != nil {
+		t.Fatalf("marshal u32: %v", err)
+	}
+	srv := simulateResultServer(t, notI128)
+	c := NewChannel(NewClient(srv.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
+
+	_, err = c.readI128(context.Background(), "balance")
+	if err == nil {
+		t.Fatal("readI128 accepted a u32 result, want a decode error")
+	}
+	if !strings.Contains(err.Error(), "channel: balance: decode result") {
+		t.Errorf("error = %q, want it to name the function and the decode step", err)
+	}
+}
+
+func TestChannel_ReadI128_Errors(t *testing.T) {
+	// We test readI128 errors via the getters that invoke it (Deposited, Balance, Withdrawn).
+	tests := []struct {
+		name     string
+		function func(*Channel) (any, error)
+		respXDR  func() (string, error)
+		wantErr  string
+	}{
+		{
+			name:     "WrongType",
+			function: func(c *Channel) (any, error) { return c.Deposited(context.Background()) },
+			respXDR:  func() (string, error) { return MarshalScValBase64(ScvU32(42)) },
+			wantErr:  "channel: deposited: decode result: stellar: expected ScVal type ScValTypeScvI128",
+		},
+		{
+			name:     "WrongTypeOnBalance",
+			function: func(c *Channel) (any, error) { return c.Balance(context.Background()) },
+			respXDR:  func() (string, error) { return MarshalScValBase64(ScvU32(1)) },
+			wantErr:  "channel: balance: decode result: stellar: expected ScVal type ScValTypeScvI128",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			xdrVal, err := tt.respXDR()
+			if err != nil {
+				t.Fatalf("build response xdr: %v", err)
+			}
+			srv := simulateResultServer(t, xdrVal)
+			channel := NewChannel(NewClient(srv.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
+
+			_, err = tt.function(channel)
+			if err == nil {
+				t.Fatalf("%s expected error containing %q, got nil", tt.name, tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("%s error = %q, want error containing %q", tt.name, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestReadI128Coverage covers readI128's simulation branch: the RPC call
+// itself fails, and the error names the getter that failed.
+func TestReadI128Coverage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "rpc down", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	c := NewChannel(NewClient(srv.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
+
+	_, err := c.readI128(context.Background(), "deposited")
+	if err == nil {
+		t.Fatal("readI128 returned no error when the RPC call failed")
+	}
+	if !strings.Contains(err.Error(), "channel: deposited:") {
+		t.Errorf("error = %q, want it to name the deposited getter", err)
+	}
+}
+
+// The remaining tests in this file exercise Channel's RPC-calling paths
+// against constructed-but-schema-accurate responses, not a genuine chain
+// capture. That's not because the contract is broken — see channel.go's
+// doc comment: it deploys and works fine once you know to give
+// commitment_key as hex — it's simply that no live-deployed instance's
+// fixtures were captured for this test file specifically. What's
+// actually being tested here is this package's own request-building and
+// response-decoding — the RPC round trip itself (SimulateCall,
+// InvokeAndSubmit) is the same code already exercised live by
+// pricebook_test.go and registry_test.go.
+
+func TestChannel_RefundWaitingPeriod_Errors(t *testing.T) {
+	tests := []struct {
+		name    string
+		server  *httptest.Server
+		wantErr string
+	}{
+		{
+			name: "simulation failure",
+			server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Simulation failed"}}`))
+			})),
+			wantErr: "channel: refund_waiting_period",
+		},
+		{
+			name: "decode failure",
+			// A well-formed ScVal of the wrong type (bool false) reaches
+			// DecodeU32 and fails there.
+			server:  simulateResultServer(t, "AAAAAAAAAAA="),
+			wantErr: "channel: refund_waiting_period: decode result",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer tt.server.Close()
+			c := NewChannel(NewClient(tt.server.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
+			_, err := c.RefundWaitingPeriod(context.Background())
+			if err == nil {
+				t.Fatal("RefundWaitingPeriod returned nil error, want error")
+			}
+			if got := err.Error(); len(got) == 0 || !contains(got, tt.wantErr) {
+				t.Errorf("RefundWaitingPeriod error = %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || searchString(s, substr))
+}
+
+func searchString(s, substr string) bool {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}

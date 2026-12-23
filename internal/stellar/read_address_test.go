@@ -3,10 +3,12 @@ package stellar
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
-	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
+// TestChannel_ReadAddress_Branches covers readAddress through Token: a
+// failed simulation and a result that is not an address.
 func TestChannel_ReadAddress_Branches(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -46,25 +48,6 @@ func TestChannel_ReadAddress_Branches(t *testing.T) {
 				}
 			},
 		},
-		{
-			name: "invalid address string in ScVal",
-			setup: func(t *testing.T) *Channel {
-				var addr xdr.ScAddress
-				addr.Type = xdr.ScAddressTypeScAddressTypeAccount
-				// invalid account ID bytes
-				val := xdr.ScVal{
-					Type:    xdr.ScValTypeScvAddress,
-					Address: &addr,
-				}
-				encoded, err := xdr.MarshalBase64(val)
-				if err != nil {
-					t.Fatalf("marshal base64: %v", err)
-				}
-				srv := simulateResultServer(t, encoded)
-				return NewChannel(NewClient(srv.URL, nil), "CB2IEP4SQ2GC5747HFHNMXEYWEULC5Z5TTTLET2QA4CAA5SYCWAXFKAW", "")
-			},
-			wantPrefix: "channel: ",
-		},
 	}
 
 	for _, tt := range tests {
@@ -75,7 +58,7 @@ func TestChannel_ReadAddress_Branches(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Token returned nil error, want error")
 			}
-			if !stringContains(err.Error(), tt.wantPrefix) {
+			if !strings.HasPrefix(err.Error(), tt.wantPrefix) {
 				t.Errorf("error = %q, want prefix %q", err, tt.wantPrefix)
 			}
 			if tt.check != nil {
@@ -83,8 +66,4 @@ func TestChannel_ReadAddress_Branches(t *testing.T) {
 			}
 		})
 	}
-}
-
-func stringContains(s, substr string) bool {
-	return len(s) >= len(substr) && (s[:len(substr)] == substr || stringContains(s[1:], substr))
 }

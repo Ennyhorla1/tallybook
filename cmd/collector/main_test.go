@@ -126,6 +126,53 @@ func setSmokeTestEnv(t *testing.T, addr string) {
 	}
 }
 
+// TestRun_StartsAndStaysUpUntilCancelled is the smoke test: run() against
+// real local Postgres must not exit on its own — it should still be
+// serving /healthz when the test cancels its context, and then shut down
+// cleanly rather than hanging or erroring.
+func TestRun_StartsAndStaysUpUntilCancelled(t *testing.T) {
+	pingPostgresOrSkip(t)
+
+	const addr = "127.0.0.1:18080"
+	setSmokeTestEnv(t, addr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- run(ctx) }()
+
+	var lastErr error
+	up := false
+	for i := 0; i < 50; i++ {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				up = true
+				break
+			}
+		}
+		lastErr = err
+		select {
+		case runErr := <-errCh:
+			t.Fatalf("run() exited early with: %v", runErr)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !up {
+		t.Fatalf("collector never became healthy: %v", lastErr)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Errorf("run() returned an error after graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run() did not return within 5s of its context being cancelled")
+	}
+}
+
 func pingPostgresOrSkip(t *testing.T) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", "localhost:5433", 3*time.Second)
@@ -192,60 +239,4 @@ func TestRun_ReturnsErrorOnInvalidOperatorSecret(t *testing.T) {
 	if err == nil {
 		t.Fatal("run() returned nil error with an invalid operator secret")
 	}
-}
-
-// TestRun_StartsAndStaysUpUntilCancelled is the smoke test: run() against
-// real local Postgres must not exit on its own — it should still be
-// serving /healthz when the test cancels its context, and then shut down
-// cleanly rather than hanging or erroring.
-func TestRun_StartsAndStaysUpUntilCancelled(t *testing.T) {
-	pingPostgresOrSkip(t)
-
-	const addr = "127.0.0.1:18080"
-	setSmokeTestEnv(t, addr)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- run(ctx) }()
-
-	var lastErr error
-	up := false
-	for i := 0; i < 50; i++ {
-		resp, err := http.Get("http://" + addr + "/healthz")
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				up = true
-				break
-			}
-		}
-		lastErr = err
-		select {
-		case runErr := <-errCh:
-			t.Fatalf("run() exited early with: %v", runErr)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	if !up {
-		t.Fatalf("collector never became healthy: %v", lastErr)
-	}
-
-	cancel()
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Errorf("run() returned an error after graceful shutdown: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("run() did not return within 5s of its context being cancelled")
-	}
-}
-
-func pingPostgresOrSkip(t *testing.T) {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp", "localhost:5433", 3*time.Second)
-	if err != nil {
-		t.Skipf("skipping: cannot reach local postgres (is `docker compose up -d` running?): %v", err)
-	}
-	conn.Close()
 }

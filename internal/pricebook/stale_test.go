@@ -44,8 +44,10 @@ type errorRecorder struct {
 }
 
 func (r *errorRecorder) Enabled(context.Context, slog.Level) bool { return true }
-func (r *errorRecorder) WithAttrs([]slog.Attr) slog.Handler       { return r }
-func (r *errorRecorder) WithGroup(string) slog.Handler            { return r }
+
+func (r *errorRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+
+func (r *errorRecorder) WithGroup(string) slog.Handler { return r }
 
 func (r *errorRecorder) Handle(_ context.Context, record slog.Record) error {
 	record.Attrs(func(a slog.Attr) bool {

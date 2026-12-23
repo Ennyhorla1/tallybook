@@ -409,34 +409,6 @@ func TestClient_GetTransaction_NotFound(t *testing.T) {
 	}
 }
 
-// TestClient_GetTransaction_RPCError covers the error return of GetTransaction
-// when the RPC node responds with a JSON-RPC error object (e.g. invalid hash
-// format). The existing success and NOT_FOUND tests both return nil from call;
-// this subtest exercises the remaining branch.
-func TestClient_GetTransaction_RPCError(t *testing.T) {
-	tests := []struct {
-		name    string
-		fixture string
-	}{
-		{"rpc error response", "send_transaction_error"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			srv, _ := fixtureServer(t, tt.fixture)
-			c := NewClient(srv.URL, nil)
-
-			_, err := c.GetTransaction(context.Background(), "0000000000000000000000000000000000000000000000000000000000000000")
-			if err == nil {
-				t.Fatal("GetTransaction returned nil error when server sent an RPC error, want error")
-			}
-			var rpcErr *RPCError
-			if !errors.As(err, &rpcErr) {
-				t.Fatalf("error %v does not wrap *RPCError", err)
-			}
-		})
-	}
-}
-
 func TestClient_SimulateTransaction_Success(t *testing.T) {
 	srv, _ := fixtureServer(t, "simulate_transaction_success")
 	c := NewClient(srv.URL, nil)
@@ -1513,5 +1485,33 @@ func ExampleClient_GetTransaction() {
 		log.Fatal(&ErrTransactionFailed{Hash: hash, ResultXDR: result.ResultXDR})
 	case GetTransactionStatusNotFound:
 		fmt.Println("not landed yet; poll again")
+	}
+}
+
+// TestClient_GetTransaction_RPCError covers the error return of GetTransaction
+// when the RPC node responds with a JSON-RPC error object (e.g. invalid hash
+// format). The existing success and NOT_FOUND tests both return nil from call;
+// this subtest exercises the remaining branch.
+func TestClient_GetTransaction_RPCError(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+	}{
+		{"rpc error response", "send_transaction_error"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _ := fixtureServer(t, tt.fixture)
+			c := NewClient(srv.URL, nil)
+
+			_, err := c.GetTransaction(context.Background(), "0000000000000000000000000000000000000000000000000000000000000000")
+			if err == nil {
+				t.Fatal("GetTransaction returned nil error when server sent an RPC error, want error")
+			}
+			var rpcErr *RPCError
+			if !errors.As(err, &rpcErr) {
+				t.Fatalf("error %v does not wrap *RPCError", err)
+			}
+		})
 	}
 }

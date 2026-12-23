@@ -10,12 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tallybook-Org/tallybook/internal/merkle"
+	"github.com/Tallybook-Org/tallybook/internal/stellar"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stellar/go-stellar-sdk/keypair"
-
-	"github.com/Tallybook-Org/tallybook/internal/merkle"
-	"github.com/Tallybook-Org/tallybook/internal/stellar"
 )
 
 // ExampleNewAnchorer shows both halves of NewAnchorer's contract.
