@@ -176,6 +176,41 @@ func TestStatementRegistry_ExtendStatementTTL(t *testing.T) {
 				}
 			},
 		},
+		{
+			// The submission was accepted (send replays the anchor
+			// capture, so its hash is known) but polling the outcome
+			// fails at the JSON-RPC level. Unlike the simulation and
+			// submission rejections above, the caller must still get
+			// the hash back alongside the error: the transaction may
+			// have landed, and the hash is the only handle for
+			// checking. The recorded invalid_xdr error shape is
+			// replayed for getTransaction; §8 forbids inventing a
+			// new capture, and the shape is what pollTransaction
+			// surfaces either way.
+			name:   "polling the outcome fails after submission",
+			signer: operator,
+			fixtures: map[string][]string{
+				methodLedger:   {fixtureAccount},
+				methodSimulate: {fixtureSimulate},
+				methodSend:     {fixtureSend},
+				methodGetTx:    {"send_transaction_error"},
+			},
+			wantHash: anchorSendHash,
+			wantSent: 1,
+			checkErr: func(t *testing.T, err error) {
+				t.Helper()
+				var rpcErr *RPCError
+				if !errors.As(err, &rpcErr) {
+					t.Fatalf("error = %v, want errors.As *RPCError", err)
+				}
+				if rpcErr.Code != -32602 {
+					t.Errorf("RPCError.Code = %d, want -32602 (the recorded invalid_xdr response)", rpcErr.Code)
+				}
+				if !strings.HasPrefix(err.Error(), "statement_registry: extend_statement_ttl: ") {
+					t.Errorf("error = %q, want it prefixed with statement_registry: extend_statement_ttl", err)
+				}
+			},
+		},
 	}
 
 	for _, tc := range tests {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -683,4 +684,104 @@ func ExampleSource_Refresh() {
 		return
 	}
 	fmt.Println("charged:", price.ChargedAmount, "price version:", price.PriceVersion)
+}
+
+func TestSource_Run_CoversTickerLoopAndCancellation(t *testing.T) {
+	// Use a tiny TTL/interval so ticks fire immediately under test without sleeping for real time.
+	firstDoc := scheduleDoc("1000")
+	book := newFakeBook(published(1, 1000, firstDoc, "https://example.com/v1.json"))
+
+	var fetchCount atomic.Int32
+	source, err := NewSource(Config{
+		Book: book,
+		Fetch: func(context.Context, string) ([]byte, error) {
+			fetchCount.Add(1)
+			return firstDoc, nil
+		},
+		TTL: 5 * time.Millisecond,
+	})
+	if err != nil {
+		// If NewSource returns an error, fail test.
+		t.Fatalf("NewSource returned unexpected error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		source.Run(ctx)
+	}()
+
+	// Wait briefly for at least one or two ticks to execute, then cancel context.
+	time.AfterFunc(20*time.Millisecond, func() {
+		cancel()
+	})
+
+	// Wait for Run to return upon cancellation, ensuring it doesn't block indefinitely.
+	doneCh := make(chan struct{})
+	go func() {
+		coreWait := func() {
+			wg.Wait()
+		}
+		coreWait()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+		// Successfully exited on context cancellation.
+	case <-time.After(2 * time.Second):
+		// Ensure we cancel to avoid leaking goroutine if stuck
+		cancel()
+		t.Fatal("Run did not return promptly upon context cancellation")
+	}
+}
+
+func TestSource_Run_ContinuesOnIterationError(t *testing.T) {
+	// Assert that an error from one iteration (e.g. Book.Latest or Fetch failure) is logged and the loop continues.
+	var latestCalls atomic.Int32
+	errBook := &errFakeBook{
+		calls: &latestCalls,
+	}
+
+	source, err := NewSource(Config{
+		Book: errBook,
+		Fetch: func(context.Context, string) ([]byte, error) {
+			return nil, errors.New("transient fetch error")
+		},
+		TTL: 2 * time.Millisecond,
+	})
+	if err != nil {
+		// If NewSource returns an error, fail test.
+		t.Fatalf("NewSource returned unexpected error: %v", err)
+	}
+
+	// Run refreshes only operators the source has been asked about, so
+	// register one first.
+	source.entryFor(testOperator)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	source.Run(ctx)
+
+	if latestCalls.Load() < 2 {
+		// Verify loop executed multiple iterations despite errors.
+		t.Errorf("Book.Latest called %d times, want the loop to keep refreshing after errors", latestCalls.Load())
+	}
+}
+
+type errFakeBook struct {
+	calls *atomic.Int32
+}
+
+func (e *errFakeBook) Latest(_ context.Context, _ string) (uint32, error) {
+	e.calls.Add(1)
+	return 0, errors.New("transient chain error")
+}
+
+func (e *errFakeBook) GetVersion(_ context.Context, _ string, _ uint32) (*stellar.PriceBookVersion, error) {
+	return nil, errors.New("not found")
 }

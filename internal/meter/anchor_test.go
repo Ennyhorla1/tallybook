@@ -10,12 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tallybook-Org/tallybook/internal/merkle"
+	"github.com/Tallybook-Org/tallybook/internal/stellar"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stellar/go-stellar-sdk/keypair"
-
-	"github.com/Tallybook-Org/tallybook/internal/merkle"
-	"github.com/Tallybook-Org/tallybook/internal/stellar"
 )
 
 // ExampleNewAnchorer shows both halves of NewAnchorer's contract.
@@ -736,5 +735,14 @@ func ExampleAnchorer_UnresolvedAttempts() {
 			continue
 		}
 		fmt.Println("period", id, "resolved:", res.Resolved, "anchored:", res.Anchored)
+	}
+}
+
+// TestProtocolFor_UnknownProtocol covers the default branch of protocolFor:
+// an unrecognised protocol string must return a non-nil error.
+func TestProtocolFor_UnknownProtocol(t *testing.T) {
+	_, err := protocolFor("not_a_real_protocol")
+	if err == nil {
+		t.Fatal("protocolFor returned nil error for unknown protocol")
 	}
 }

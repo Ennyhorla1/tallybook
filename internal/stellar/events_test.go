@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -780,4 +781,346 @@ func ExampleStatementResolveEvent() {
 	// Output:
 	// zero value: seq=0 credited=<nil>
 	// event matches submitted resolution: true
+}
+
+// TestDecodeChannelRefundEvent_ErrorPaths covers all three error paths in
+// DecodeChannelRefundEvent: bad base64, non-address field 0, and non-i128
+// field 1.
+func TestDecodeChannelRefundEvent_ErrorPaths(t *testing.T) {
+	const validFrom = "GAJ46LDZSSYAB4YY6VMPM763P652ZROT7TBG3YYE3BZBAUZDXYDDK6OY"
+
+	// valid address ScVal for field 0
+	addrVal, err := ScvAddress(validFrom)
+	if err != nil {
+		t.Fatalf("ScvAddress: %v", err)
+	}
+
+	// helper to build a 2-field vec as base64
+	vec2B64 := func(t *testing.T, f0, f1 xdr.ScVal) string {
+		t.Helper()
+		b64, err := MarshalScValBase64(ScvVec([]xdr.ScVal{f0, f1}))
+		if err != nil {
+			t.Fatalf("MarshalScValBase64: %v", err)
+		}
+		return b64
+	}
+
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "invalid base64",
+			value: "not-valid-base64!!!",
+		},
+		{
+			// field 0 is a u32, not an address ScVal
+			name:  "field 0 not an address",
+			value: vec2B64(t, ScvU32(42), ScvU32(99)),
+		},
+		{
+			// field 0 is a valid address, field 1 is a u32 not an i128
+			name:  "field 1 not an i128",
+			value: vec2B64(t, addrVal, ScvU32(99)),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := DecodeChannelRefundEvent(tt.value)
+			if err == nil {
+				t.Fatal("DecodeChannelRefundEvent returned nil error")
+			}
+		})
+	}
+}
+
+// TestDecodePriceBookPublishEvent_ErrorPaths covers the five error branches:
+// malformed base64, wrong field count, and a wrong type for each of the four
+// decoded fields (operator, version, schedule_hash, effective_ledger).
+func TestDecodePriceBookPublishEvent_ErrorPaths(t *testing.T) {
+	validAddr, err := ScvAddress("GBUSXHXV53RH2DXO4OJZXJY7AULCBFFO6DHGAAL6XK77BG5V2NSE253A")
+	if err != nil {
+		t.Fatalf("ScvAddress: %v", err)
+	}
+	var hashBytes [32]byte
+	validHash := ScvBytes(hashBytes[:])
+
+	tests := []struct {
+		name     string
+		buildB64 func() string
+		wantErr  bool
+	}{
+		{
+			name:     "malformed base64",
+			buildB64: func() string { return "not-valid-base64!!!" },
+			wantErr:  true,
+		},
+		{
+			name: "wrong field count (3 instead of 4)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, ScvU32(1), validHash}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 0 wrong type (u32 instead of address)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{ScvU32(99), ScvU32(1), validHash, ScvU32(100)}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 1 wrong type (address instead of u32)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, validAddr, validHash, ScvU32(100)}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 2 wrong type (u32 instead of bytes)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, ScvU32(1), ScvU32(99), ScvU32(100)}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 3 wrong type (address instead of u32)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, ScvU32(1), validHash, validAddr}))
+				return b
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodePriceBookPublishEvent(tc.buildB64())
+			if tc.wantErr && err == nil {
+				t.Error("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// TestDecodeStatementDisputeEvent_ErrorPaths covers the five error branches:
+// malformed base64, wrong field count, and a wrong type for each of the four
+// decoded fields (operator, consumer, seq, reason_hash).
+func TestDecodeStatementDisputeEvent_ErrorPaths(t *testing.T) {
+	validAddr, err := ScvAddress("GBUSXHXV53RH2DXO4OJZXJY7AULCBFFO6DHGAAL6XK77BG5V2NSE253A")
+	if err != nil {
+		t.Fatalf("ScvAddress: %v", err)
+	}
+	var hashBytes [32]byte
+	validHash := ScvBytes(hashBytes[:])
+
+	tests := []struct {
+		name     string
+		buildB64 func() string
+		wantErr  bool
+	}{
+		{
+			name:     "malformed base64",
+			buildB64: func() string { return "!!!" },
+			wantErr:  true,
+		},
+		{
+			name: "wrong field count (3 instead of 4)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, validAddr, ScvU64(1)}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 0 wrong type (u32 instead of address)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{ScvU32(1), validAddr, ScvU64(1), validHash}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 1 wrong type (u32 instead of address)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, ScvU32(1), ScvU64(1), validHash}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 2 wrong type (address instead of u64)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, validAddr, validAddr, validHash}))
+				return b
+			},
+			wantErr: true,
+		},
+		{
+			name: "field 3 wrong type (u32 instead of bytes)",
+			buildB64: func() string {
+				b, _ := MarshalScValBase64(ScvVec([]xdr.ScVal{validAddr, validAddr, ScvU64(1), ScvU32(99)}))
+				return b
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeStatementDisputeEvent(tc.buildB64())
+			if tc.wantErr && err == nil {
+				t.Error("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// TestDecodeStatementAnchorEvent_ErrorBranches covers every error return in
+// DecodeStatementAnchorEvent: wrong field count and each of the 7 field-decode
+// failures (Closes #498).
+func TestDecodeStatementAnchorEvent_ErrorBranches(t *testing.T) {
+	const addr = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+	goodAddr, err := ScvAddress(addr)
+	if err != nil {
+		t.Fatalf("ScvAddress: %v", err)
+	}
+	goodI128, err := ScvI128(big.NewInt(1))
+	if err != nil {
+		t.Fatalf("ScvI128: %v", err)
+	}
+	// protocol wire form: Vec[Symbol("X402")] — matches scvProtocol(ProtocolX402)
+	goodProtocol := ScvVec([]xdr.ScVal{ScvSymbol("X402")})
+
+	valid := []xdr.ScVal{
+		goodAddr,                   // 0: operator
+		goodAddr,                   // 1: consumer
+		ScvU64(1),                  // 2: seq
+		ScvBytes(make([]byte, 32)), // 3: usage_root
+		goodI128,                   // 4: amount_billed
+		goodI128,                   // 5: amount_settled
+		goodProtocol,               // 6: protocol
+	}
+
+	mustB64 := func(t *testing.T, fields []xdr.ScVal) string {
+		t.Helper()
+		b64, err := MarshalScValBase64(ScvVec(fields))
+		if err != nil {
+			t.Fatalf("MarshalScValBase64: %v", err)
+		}
+		return b64
+	}
+
+	t.Run("wrong_field_count", func(t *testing.T) {
+		if _, err := DecodeStatementAnchorEvent(mustB64(t, valid[:6])); err == nil {
+			t.Error("expected error for wrong field count, got nil")
+		}
+	})
+
+	tests := []struct {
+		name string
+		pos  int
+		bad  xdr.ScVal
+	}{
+		{"bad_operator", 0, ScvU32(0)},
+		{"bad_consumer", 1, ScvU32(0)},
+		{"bad_seq", 2, ScvString("x")},
+		{"bad_usage_root", 3, ScvU32(0)},
+		{"bad_amount_billed", 4, ScvString("x")},
+		{"bad_amount_settled", 5, ScvString("x")},
+		{"bad_protocol", 6, ScvU32(0)},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			fields := slices.Clone(valid)
+			fields[tc.pos] = tc.bad
+			if _, err := DecodeStatementAnchorEvent(mustB64(t, fields)); err == nil {
+				t.Errorf("expected error for position %d (%s), got nil", tc.pos, tc.name)
+			}
+		})
+	}
+}
+
+// TestDecodeChannelOpenEvent_ErrorBranches covers every error return in
+// DecodeChannelOpenEvent: wrong field count and each of the 6 field-decode
+// failures (Closes #500).
+func TestDecodeChannelOpenEvent_ErrorBranches(t *testing.T) {
+	const from = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+	const to = "GCWV2YQTXWP72QTU5YX5FM237RCHY6REV6BL6TKBEFCQ5R2QCTX67VUG"
+	const token = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+
+	fromVal, err := ScvAddress(from)
+	if err != nil {
+		t.Fatalf("ScvAddress from: %v", err)
+	}
+	toVal, err := ScvAddress(to)
+	if err != nil {
+		t.Fatalf("ScvAddress to: %v", err)
+	}
+	tokenVal, err := ScvAddress(token)
+	if err != nil {
+		t.Fatalf("ScvAddress token: %v", err)
+	}
+	goodI128, err := ScvI128(big.NewInt(500))
+	if err != nil {
+		t.Fatalf("ScvI128: %v", err)
+	}
+
+	valid := []xdr.ScVal{
+		fromVal,                    // 0: from
+		ScvBytes(make([]byte, 32)), // 1: commitment_key
+		toVal,                      // 2: to
+		tokenVal,                   // 3: token
+		goodI128,                   // 4: amount
+		ScvU32(20),                 // 5: refund_waiting_period
+	}
+
+	mustB64 := func(t *testing.T, fields []xdr.ScVal) string {
+		t.Helper()
+		b64, err := MarshalScValBase64(ScvVec(fields))
+		if err != nil {
+			t.Fatalf("MarshalScValBase64: %v", err)
+		}
+		return b64
+	}
+
+	t.Run("wrong_field_count", func(t *testing.T) {
+		if _, err := DecodeChannelOpenEvent(mustB64(t, valid[:5])); err == nil {
+			t.Error("expected error for wrong field count, got nil")
+		}
+	})
+
+	tests := []struct {
+		name string
+		pos  int
+		bad  xdr.ScVal
+	}{
+		{"bad_from", 0, ScvU32(0)},
+		{"bad_commitment_key", 1, ScvU32(0)},
+		{"bad_to", 2, ScvU32(0)},
+		{"bad_token", 3, ScvU32(0)},
+		{"bad_amount", 4, ScvString("x")},
+		{"bad_refund_waiting_period", 5, ScvString("x")},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			fields := slices.Clone(valid)
+			fields[tc.pos] = tc.bad
+			if _, err := DecodeChannelOpenEvent(mustB64(t, fields)); err == nil {
+				t.Errorf("expected error for position %d (%s), got nil", tc.pos, tc.name)
+			}
+		})
+	}
 }

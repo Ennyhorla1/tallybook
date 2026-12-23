@@ -3,6 +3,7 @@ package stellar
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/strkey"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 // realOperator is a real operator address with real published price book
@@ -196,7 +198,7 @@ func TestPriceBook_Publish(t *testing.T) {
 	var scheduleHash [32]byte
 	copy(scheduleHash[:], []byte("test-schedule-v-probe-capture--")) // placeholder; exact bytes don't matter, the mock server ignores args
 
-	version, hash, err := pb.Publish(context.Background(), signer, scheduleHash, "https://example.com/probe-schedule-capture.json", 4750000)
+	version, hash, err := pb.Publish(context.Background(), signer, scheduleHash, "https://example.com/schedule.json", 4600000)
 	if err != nil {
 		t.Fatalf("Publish returned unexpected error: %v", err)
 	}
@@ -359,7 +361,6 @@ func ExamplePriceBook_Publish() {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	// The same disposable testnet signer TestPriceBook_Publish uses.
 	signer, err := keypair.ParseFull("SBE7WEPVPEWTUGU2BV5UKXMATWS5P47HZQQ3VPCVCHMXK37UMS63DUFU")
 	if err != nil {
 		log.Fatal(err)
@@ -406,4 +407,449 @@ func ExamplePriceBook_GetVersion() {
 	fmt.Println("uri:", v.URI)
 	fmt.Println("effective ledger:", v.EffectiveLedger)
 	fmt.Printf("schedule hash: %x\n", v.ScheduleHash)
+}
+
+// TestPriceBook_Latest_InvalidOperator covers the ScvAddress error branch of
+// Latest — when the operator argument is not a valid G... or C... strkey the
+// function returns an error before making any RPC call.
+func TestPriceBook_Latest_InvalidOperator(t *testing.T) {
+	tests := []struct {
+		name     string
+		operator string
+	}{
+		{"empty", ""},
+		{"not strkey", "not-a-valid-address"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No server needed: ScvAddress fails before the first RPC call.
+			pb := NewPriceBook(NewClient("http://127.0.0.1:0", nil), realPriceBookContractID, "")
+			_, err := pb.Latest(context.Background(), tt.operator)
+			if err == nil {
+				t.Fatalf("Latest(%q) returned nil error, want error for invalid operator", tt.operator)
+			}
+			if !strings.Contains(err.Error(), "price_book: latest:") {
+				t.Errorf("error %q does not carry expected price_book: latest: prefix", err.Error())
+			}
+		})
+	}
+}
+
+// TestPriceBook_Latest_BadResult covers the DecodeU32 error branch of Latest —
+// when the simulate call succeeds but returns an ScVal of the wrong type
+// (ScvVoid here, recorded in testdata/stellar/pricebook_latest_bad_result.json).
+func TestPriceBook_Latest_BadResult(t *testing.T) {
+	srv := singleFixtureServer(t, "pricebook_latest_bad_result")
+	pb := NewPriceBook(NewClient(srv.URL, nil), realPriceBookContractID, "")
+
+	_, err := pb.Latest(context.Background(), realOperator)
+	if err == nil {
+		t.Fatal("Latest with wrong-type ScVal returned nil error, want DecodeU32 error")
+	}
+	if !strings.Contains(err.Error(), "price_book: latest:") {
+		t.Errorf("error %q does not carry expected price_book: latest: prefix", err.Error())
+	}
+}
+
+// TestPriceBook_GetVersion_ErrorPaths covers the three error branches of
+// GetVersion: an invalid operator address (ScvAddress), a simulation failure
+// (ErrSimulationFailed), and an un-decodable result (wrong map structure).
+func TestPriceBook_GetVersion_ErrorPaths(t *testing.T) {
+	tests := []struct {
+		name        string
+		operator    string
+		fixtureBody string
+		wantErrIs   func(error) bool
+	}{
+		{
+			name:     "invalid operator address",
+			operator: "not-a-stellar-address",
+			// server never reached; ScvAddress rejects it first
+			fixtureBody: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":1}}`,
+			wantErrIs:   func(err error) bool { return err != nil },
+		},
+		{
+			name:        "simulation failure",
+			operator:    realOperator,
+			fixtureBody: `{"jsonrpc":"2.0","id":1,"result":{"error":"HostError: Error(Contract, #2)","latestLedger":1}}`,
+			wantErrIs: func(err error) bool {
+				var simErr *ErrSimulationFailed
+				return errors.As(err, &simErr)
+			},
+		},
+		{
+			name:     "result wrong type (u32 instead of map)",
+			operator: realOperator,
+			// returnVal is a u32 ScVal encoded as base64 — simulateTransaction
+			// wraps it in a "results" array with a "xdr" field.
+			fixtureBody: func() string {
+				u32Xdr, _ := MarshalScValBase64(ScvU32(42))
+				return `{"jsonrpc":"2.0","id":1,"result":{"results":[{"xdr":"` + u32Xdr + `"}],"latestLedger":1}}`
+			}(),
+			wantErrIs: func(err error) bool { return err != nil },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.fixtureBody)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			t.Cleanup(srv.Close)
+
+			pb := NewPriceBook(NewClient(srv.URL, nil), realPriceBookContractID, "")
+			_, err := pb.GetVersion(context.Background(), tc.operator, 1)
+			if !tc.wantErrIs(err) {
+				t.Errorf("GetVersion error = %v, did not match expected condition", err)
+			}
+		})
+	}
+}
+
+// simulateSuccessServer returns a server that always responds with a
+// simulateTransaction success whose return value is the provided ScVal.
+func simulateSuccessServer(t *testing.T, returnVal xdr.ScVal) *httptest.Server {
+	t.Helper()
+	xdrB64, err := MarshalScValBase64(returnVal)
+	if err != nil {
+		t.Fatalf("simulateSuccessServer: MarshalScValBase64: %v", err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"transactionData": "AAAA",
+			"minResourceFee":  "100",
+			"events":          []any{},
+			"results":         []map[string]any{{"xdr": xdrB64}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("simulateSuccessServer: json.Marshal: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// buildGetTransactionSuccessBody returns a JSON getTransaction SUCCESS
+// response whose resultMetaXdr encodes a TransactionMeta V3 carrying returnVal
+// as its Soroban return value.
+func buildGetTransactionSuccessBody(t *testing.T, returnVal xdr.ScVal) []byte {
+	t.Helper()
+	meta := xdr.TransactionMeta{
+		V: 3,
+		V3: &xdr.TransactionMetaV3{
+			Ext:         xdr.ExtensionPoint{V: 0},
+			SorobanMeta: &xdr.SorobanTransactionMeta{Ext: xdr.SorobanTransactionMetaExt{V: 0}, ReturnValue: returnVal},
+		},
+	}
+	raw, err := meta.MarshalBinary()
+	if err != nil {
+		t.Fatalf("buildGetTransactionSuccessBody: MarshalBinary: %v", err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"status":          "SUCCESS",
+			"hash":            strings.Repeat("0", 64),
+			"resultMetaXdr":   base64.StdEncoding.EncodeToString(raw),
+			"ledger":          1000,
+			"ledgerCloseTime": "1000",
+			"resultXdr":       "",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildGetTransactionSuccessBody: json.Marshal: %v", err)
+	}
+	return body
+}
+
+// TestPriceBook_VersionAt_Errors covers the three error returns in VersionAt
+// (Closes #501).
+func TestPriceBook_VersionAt_Errors(t *testing.T) {
+	t.Run("bad_operator_address", func(t *testing.T) {
+		// ScvAddress returns an error for a non-strkey string.
+		pb := NewPriceBook(NewClient("http://127.0.0.1:1", nil), realPriceBookContractID, "")
+		_, err := pb.VersionAt(context.Background(), "not-a-valid-stellar-address", 1)
+		if err == nil {
+			t.Fatal("expected error for invalid operator address, got nil")
+		}
+		if !strings.Contains(err.Error(), "version_at") {
+			t.Errorf("error %v does not mention version_at", err)
+		}
+	})
+
+	t.Run("simulation_error", func(t *testing.T) {
+		// simulate_transaction_error fixture returns result.error, triggering ErrSimulationFailed.
+		srv := singleFixtureServer(t, "simulate_transaction_error")
+		pb := NewPriceBook(NewClient(srv.URL, nil), realPriceBookContractID, "")
+		_, err := pb.VersionAt(context.Background(), realOperator, 4600000)
+		if err == nil {
+			t.Fatal("expected error from simulation failure, got nil")
+		}
+		if !strings.Contains(err.Error(), "version_at") {
+			t.Errorf("error %v does not mention version_at", err)
+		}
+	})
+
+	t.Run("decode_result_wrong_type", func(t *testing.T) {
+		// Server returns a successful simulation with an ScvString instead of ScvU32.
+		srv := simulateSuccessServer(t, ScvString("not-uint32"))
+		pb := NewPriceBook(NewClient(srv.URL, nil), realPriceBookContractID, "")
+		_, err := pb.VersionAt(context.Background(), realOperator, 4600000)
+		if err == nil {
+			t.Fatal("expected decode error for wrong result type, got nil")
+		}
+		if !strings.Contains(err.Error(), "version_at") {
+			t.Errorf("error %v does not mention version_at", err)
+		}
+	})
+}
+
+// TestPriceBook_Publish_Errors covers the reachable error returns in Publish.
+// The ScvAddress(signer.Address()) branch is unreachable: keypair.Full always
+// returns a valid G... strkey. The two reachable branches are InvokeAndSubmit
+// failure and DecodeU32 failure on the return value (Closes #503).
+func TestPriceBook_Publish_Errors(t *testing.T) {
+	signer, err := keypair.ParseFull("SBE7WEPVPEWTUGU2BV5UKXMATWS5P47HZQQ3VPCVCHMXK37UMS63DUFU")
+	if err != nil {
+		t.Fatalf("parse signer: %v", err)
+	}
+	var scheduleHash [32]byte
+
+	t.Run("invoke_and_submit_error", func(t *testing.T) {
+		// getLedgerEntries succeeds; simulateTransaction returns an error response.
+		srv := methodRoutedServer(t, map[string]string{
+			"getLedgerEntries":    "pricebook_publish_01_getledgerentries_account",
+			"simulateTransaction": "simulate_transaction_error",
+		})
+		pb := NewPriceBook(NewClient(srv.URL, nil), realPriceBookContractID, "Test SDF Network ; September 2015")
+		_, _, err := pb.Publish(context.Background(), signer, scheduleHash, "https://example.com/schedule.json", 4750000)
+		if err == nil {
+			t.Fatal("expected error from InvokeAndSubmit failure, got nil")
+		}
+		if !strings.Contains(err.Error(), "publish") {
+			t.Errorf("error %v does not mention publish", err)
+		}
+	})
+
+	t.Run("decode_result_wrong_type", func(t *testing.T) {
+		// Full 4-call flow succeeds but getTransaction returns an ScvString
+		// as the Soroban return value instead of ScvU32.
+		wrongTypeMeta := buildGetTransactionSuccessBody(t, ScvString("not-uint32"))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Method string `json:"method"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			fixtures := map[string]string{
+				"getLedgerEntries":    "pricebook_publish_01_getledgerentries_account",
+				"simulateTransaction": "pricebook_publish_02_simulate",
+				"sendTransaction":     "pricebook_publish_03_send",
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if name, ok := fixtures[req.Method]; ok {
+				data := loadFixtureRaw(t, name)
+				_, _ = w.Write(data)
+			} else {
+				_, _ = w.Write(wrongTypeMeta)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		pb := NewPriceBook(NewClient(srv.URL, nil), realPriceBookContractID, "Test SDF Network ; September 2015")
+		_, _, err := pb.Publish(context.Background(), signer, scheduleHash, "https://example.com/schedule.json", 4750000)
+		if err == nil {
+			t.Fatal("expected decode error for non-U32 publish return value, got nil")
+		}
+		if !strings.Contains(err.Error(), "publish") {
+			t.Errorf("error %v does not mention publish", err)
+		}
+	})
+}
+
+// TestDecodePriceBookVersionErrors covers the two shapes a price book
+// version is never decoded from: a value that is not a map at all, and a
+// map with none of the version's fields.
+func TestDecodePriceBookVersionErrors(t *testing.T) {
+	t.Run("not a map", func(t *testing.T) {
+		if _, err := decodePriceBookVersion(ScvU32(1)); err == nil {
+			t.Error("decodePriceBookVersion accepted a u32, want an error")
+		}
+	})
+
+	t.Run("map with no fields", func(t *testing.T) {
+		empty := &xdr.ScMap{}
+		if _, err := decodePriceBookVersion(xdr.ScVal{Type: xdr.ScValTypeScvMap, Map: &empty}); err == nil {
+			t.Error("decodePriceBookVersion accepted an empty map, want an error")
+		}
+	})
+}
+
+func TestDecodePriceBookVersion_Errors(t *testing.T) {
+	validOperator, err := ScvAddress("GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX")
+	if err != nil {
+		t.Fatalf("setup address: %v", err)
+	}
+
+	buildValidMap := func() []xdr.ScMapEntry {
+		return []xdr.ScMapEntry{
+			{Key: ScvString("operator"), Val: validOperator},
+			{Key: ScvString("version"), Val: ScvU32(1)},
+			{Key: ScvString("schedule_hash"), Val: ScvBytes(make([]byte, 32))},
+			{Key: ScvString("uri"), Val: ScvString("https://example.com/pricebook")},
+			{Key: ScvString("effective_ledger"), Val: ScvU32(100)},
+			{Key: ScvString("published_ledger"), Val: ScvU32(90)},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		entries []xdr.ScMapEntry
+		mapVal  *xdr.ScVal
+	}{
+		{
+			name: "not a map",
+			mapVal: func() *xdr.ScVal {
+				v := ScvU32(1)
+				return &v
+			}(),
+		},
+		{
+			name: "missing operator",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return entries[1:]
+			}(),
+		},
+		{
+			name: "invalid operator type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[0] = xdr.ScMapEntry{Key: ScvString("operator"), Val: ScvU32(999)}
+				return entries
+			}(),
+		},
+		{
+			name: "missing version",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:1], entries[2:]...)
+			}(),
+		},
+		{
+			name: "invalid version type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[1] = xdr.ScMapEntry{Key: ScvString("version"), Val: ScvString("not-u32")}
+				return entries
+			}(),
+		},
+		{
+			name: "missing schedule_hash",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:2], entries[3:]...)
+			}(),
+		},
+		{
+			name: "invalid schedule_hash bytes type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[2] = xdr.ScMapEntry{Key: ScvString("schedule_hash"), Val: ScvU32(123)}
+				return entries
+			}(),
+		},
+		{
+			name: "schedule_hash wrong length",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[2] = xdr.ScMapEntry{Key: ScvString("schedule_hash"), Val: ScvBytes([]byte{1, 2, 3})}
+				return entries
+			}(),
+		},
+		{
+			name: "missing uri",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:3], entries[4:]...)
+			}(),
+		},
+		{
+			name: "invalid uri type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[3] = xdr.ScMapEntry{Key: ScvString("uri"), Val: ScvU32(123)}
+				return entries
+			}(),
+		},
+		{
+			name: "missing effective_ledger",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return append(entries[:4], entries[5:]...)
+			}(),
+		},
+		{
+			name: "invalid effective_ledger type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[4] = xdr.ScMapEntry{Key: ScvString("effective_ledger"), Val: ScvString("abc")}
+				return entries
+			}(),
+		},
+		{
+			name: "missing published_ledger",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				return entries[:5]
+			}(),
+		},
+		{
+			name: "invalid published_ledger type",
+			entries: func() []xdr.ScMapEntry {
+				entries := buildValidMap()
+				entries[5] = xdr.ScMapEntry{Key: ScvString("published_ledger"), Val: ScvString("abc")}
+				return entries
+			}(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var val xdr.ScVal
+			if tt.mapVal != nil {
+				val = *tt.mapVal
+			} else {
+				mapType := xdr.ScMap(tt.entries)
+				mapPtr := &mapType
+				val = xdr.ScVal{
+					Type: xdr.ScValTypeScvMap,
+					Map:  &mapPtr,
+				}
+			}
+
+			_, err := decodePriceBookVersion(val)
+			if err == nil {
+				t.Errorf("decodePriceBookVersion() expected error for %s, got nil", tt.name)
+			}
+		})
+	}
+}
+
+// TestDecodePriceBookVersionCoverage covers a map ScVal whose map pointer
+// is nil, which the XDR union allows and the decoder must refuse.
+func TestDecodePriceBookVersionCoverage(t *testing.T) {
+	if _, err := decodePriceBookVersion(xdr.ScVal{Type: xdr.ScValTypeScvMap}); err == nil {
+		t.Error("decodePriceBookVersion accepted a map ScVal with no map, want an error")
+	}
 }
