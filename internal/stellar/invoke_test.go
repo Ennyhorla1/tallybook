@@ -7,13 +7,13 @@ import (
 	"errors"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"strings"
-	"testing"
+"testing"
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
@@ -445,7 +445,58 @@ func TestAuthCredentialsAddressKey_DistinguishesAddresses(t *testing.T) {
 		t.Error("Address and AddressV2 for the same address produced different keys")
 	}
 }
+// TestFetchSequenceNumber covers the fetchSequenceNumber function and its branches (#493).
+func TestFetchSequenceNumber(t *testing.T) {
+	tests := []struct {
+		name        string
+		statusCode  int
+		responseBody string
+		wantError   bool
+		wantSeq     int64
+	}{
+		{
+			name:        "success",
+			statusCode:  http.StatusOK,
+			responseBody: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":4611230,"entries":[{"key":"AAAABg==","xdr":"AAAAgA==","liveUntilLedgerSeq":5000000}]}}`,
+			wantError:   false,
+			wantSeq:      4611230,
+		},
+		{
+			name:        "rpc error",
+			statusCode:  http.StatusOK,
+			responseBody: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid request"}}`,
+			wantError:   true,
+		},
+		{
+			name:        "http error",
+			statusCode:  http.StatusInternalServerError,
+			responseBody: `internal server error`,
+			wantError:   true,
+		},
+		{
+			name:        "not found / empty entries",
+			statusCode:  http.StatusOK,
+			responseBody: `{"jsonrpc":"2.0","id":1,"result":{"latestLedger":4611230,"entries":[]}}`,
+			wantError:   true,
+		},
+	}
 
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.statusCode)
+				_, _ = w.Write([]byte(tt.responseBody))
+			}))
+			defer srv.Close()
+
+			client := NewClient(srv.URL, nil)
+			_, err := fetchSequenceNumber(context.Background(), client, "GBUSXHXV53RH2DXO4OJZXJY7AULCBFFO6DHGAAL6XK77BG5V2NSE253A")
+			if (err != nil) != tt.wantError {
+				t.Errorf("fetchSequenceNumber() error = %v, wantError %v", err, tt.wantError)
+			}
+		})
+	}
+}
 // ExampleSimulateCall reads an operator's latest price book version through
 // the generic call underneath the typed bindings. The source account is
 // arbitrary because a simulated read never touches its state. It replays the
@@ -479,67 +530,4 @@ func ExampleSimulateCall() {
 		log.Fatal(err)
 	}
 	fmt.Println("latest version:", version)
-}
-
-// ExampleInvokeAndSubmit performs a single-party contract write: price_book's
-// publish, where the signer is both the transaction source and the operator
-// whose authorization the contract requires. A call that also needs a second
-// party's authorization, such as resolve_dispute, uses
-// InvokeAndSubmitWithAuth instead. The returned value is decoded from the
-// settled transaction's own result metadata, not from what simulation
-// predicted, so it is the value that actually landed on chain. It replays
-// the recorded responses of a real testnet publish (account lookup,
-// simulate, send, poll), so no real network connection is opened. No
-// // Output: is asserted, deliberately: go test then only compiles this
-// example, which is enough to break the build if the signature changes,
-// while TestPriceBook_Publish asserts the same flow's version and
-// transaction hash.
-func ExampleInvokeAndSubmit() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	handler, err := sequencedFixtureHandler(map[string][]string{
-		"getLedgerEntries":    {"pricebook_publish_01_getledgerentries_account"},
-		"simulateTransaction": {"pricebook_publish_02_simulate"},
-		"sendTransaction":     {"pricebook_publish_03_send"},
-		"getTransaction":      {"pricebook_publish_04_gettransaction_success"},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
-
-	// The same disposable testnet signer TestPriceBook_Publish uses.
-	signer, err := keypair.ParseFull("SBE7WEPVPEWTUGU2BV5UKXMATWS5P47HZQQ3VPCVCHMXK37UMS63DUFU")
-	if err != nil {
-		log.Fatal(err)
-	}
-	operator, err := ScvAddress(signer.Address())
-	if err != nil {
-		log.Fatal(err)
-	}
-	scheduleHash := sha256.Sum256([]byte("example price schedule"))
-	args := []xdr.ScVal{
-		operator,
-		ScvBytes(scheduleHash[:]),
-		ScvString("https://example.com/schedule.json"),
-		ScvU32(4750000),
-	}
-
-	result, tx, err := InvokeAndSubmit(ctx, NewClient(srv.URL, nil), "Test SDF Network ; September 2015", signer, realPriceBookContractID, "publish", args)
-	if err != nil {
-		// tx is set on every failure after the node answered
-		// sendTransaction (refused at submission, failed on chain, or a
-		// return value that would not decode), so a caller can log the
-		// hash it needs to investigate. It is empty only when nothing was
-		// submitted.
-		log.Fatal(err)
-	}
-	version, err := DecodeU32(result)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("published version:", version)
-	fmt.Println("transaction:", tx)
 }
