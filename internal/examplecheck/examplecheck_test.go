@@ -99,4 +99,3 @@ func TestEveryExampleAssertsOrExplains(t *testing.T) {
 		t.Errorf("%s has no // Output: directive and no comment explaining why output is not asserted", b)
 	}
 }
-
